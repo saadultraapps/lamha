@@ -44,7 +44,7 @@ cd installer && makensis installer.nsi
 
 ### المطور
 
-سعد محمود · simplemason.sm@gmail.com
+سعد محمود - مصر والبحرين
 
 ---
 
@@ -85,7 +85,7 @@ cd installer && makensis installer.nsi
 
 ### Developer
 
-Saad Mahmoud · simplemason.sm@gmail.com
+Saad Mahmoud · Egypt & Bahrain
 
 ---
 
