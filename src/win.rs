@@ -1,0 +1,927 @@
+//! Windows side: tray icon, global hotkeys, screen capture with a selection overlay, scrolling capture.
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+use crate::platform::{CaptureKind, Incoming, Shared};
+use image::RgbaImage;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Storage::Xps::PrintWindow;
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::SystemInformation::GetSystemTime;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Time::SystemTimeToFileTime;
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+static AGENT: AtomicIsize = AtomicIsize::new(0);
+static BUSY: AtomicBool = AtomicBool::new(false);
+static LAST_REGION: Mutex<Option<RECT>> = Mutex::new(None);
+static LAST_SAVED: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static SCROLL_STOP: AtomicBool = AtomicBool::new(false);
+
+const AGENT_CLASS: &str = "LamhaAgentWindow";
+const WM_APP_CAPTURE: u32 = WM_APP + 1;
+const WM_APP_HOTKEYS: u32 = WM_APP + 2;
+const WM_TRAY: u32 = WM_APP + 3;
+const WM_APP_QUIT: u32 = WM_APP + 4;
+const WM_APP_NOTIFY: u32 = WM_APP + 5;
+const WM_APP_SUSPEND: u32 = WM_APP + 6;
+fn tx(s: &'static str) -> &'static str { crate::i18n::raw(s) }
+
+fn wz(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+fn hinst() -> HINSTANCE { unsafe { GetModuleHandleW(std::ptr::null()) } }
+fn editor(sh: &Shared) -> HWND { sh.editor_hwnd.load(Ordering::SeqCst) as HWND }
+fn agent() -> HWND { AGENT.load(Ordering::SeqCst) as HWND }
+
+/// Must run before any window exists so all coordinates are real pixels
+pub fn init_dpi() { unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); } }
+
+// ------------------------------------------------------------------ single instance
+pub fn forward_to_running(files: &[std::path::PathBuf]) -> bool {
+    unsafe {
+        let cls = wz(AGENT_CLASS);
+        let h = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if h.is_null() { return false; }
+        let joined: String = files.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>().join("\n");
+        let data: Vec<u16> = joined.encode_utf16().collect();
+        let cds = COPYDATASTRUCT { dwData: 0x4C414B54, cbData: (data.len() * 2) as u32, lpData: data.as_ptr() as *mut c_void };
+        AllowSetForegroundWindow(ASFW_ANY);
+        SendMessageW(h, WM_COPYDATA, 0, &cds as *const _ as LPARAM);
+        true
+    }
+}
+
+// ------------------------------------------------------------------ public API used by the editor
+pub fn start(shared: Arc<Shared>) {
+    let _ = SHARED.set(shared);
+    std::thread::spawn(agent_main);
+    // wait until the agent window exists so early requests are not lost
+    for _ in 0..100 { if AGENT.load(Ordering::SeqCst) != 0 { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+}
+pub fn request_capture(_s: &Arc<Shared>, kind: CaptureKind, delay: u32) {
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+        let k = match kind { CaptureKind::Region => 0, CaptureKind::Full => 1, CaptureKind::Window => 2, CaptureKind::Scroll => 3, CaptureKind::Repeat => 4 };
+        PostMessageW(agent(), WM_APP_CAPTURE, k, delay as isize);
+    }
+}
+pub fn update_hotkeys() { unsafe { PostMessageW(agent(), WM_APP_HOTKEYS, 0, 0); } }
+/// Turn the global shortcuts off while a new one is being typed in the settings
+pub fn suspend_hotkeys(on: bool) { unsafe { SendMessageW(agent(), WM_APP_SUSPEND, on as usize, 0); } }
+pub fn open_file(p: &std::path::Path) {
+    let f = wz(&p.to_string_lossy()); let op = wz("open");
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), f.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL); }
+}
+pub fn reveal_file(p: &std::path::Path) {
+    let exe = wz("explorer.exe"); let args = wz(&format!("/select,\"{}\"", p.to_string_lossy())); let op = wz("open");
+    unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), exe.as_ptr(), args.as_ptr(), std::ptr::null(), SW_SHOWNORMAL); }
+}
+pub fn hide_editor(s: &Shared) { unsafe { ShowWindow(editor(s), SW_HIDE); } }
+pub fn show_editor(s: &Shared) {
+    unsafe {
+        let h = editor(s);
+        if h.is_null() { return; }
+        // the first time after starting next to the clock: open it as big as it was last time
+        let max = IsWindowVisible(h) == 0 && crate::config::WinGeom::load().max;
+        ShowWindow(h, if max { SW_SHOWMAXIMIZED } else { SW_SHOW });
+        if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
+        SetForegroundWindow(h);
+    }
+    if let Some(c) = s.ctx.get() { c.request_repaint(); }
+}
+pub fn notify(text: &str) {
+    let mut v: Vec<u16> = text.encode_utf16().collect(); v.push(0);
+    let b = Box::new(v);
+    unsafe { PostMessageW(agent(), WM_APP_NOTIFY, 0, Box::into_raw(b) as isize); }
+}
+pub fn shutdown() { unsafe { SendMessageW(agent(), WM_APP_QUIT, 0, 0); } }
+pub fn set_autostart(on: bool) {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let path = wz("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 { return; }
+        // the name used before the app was renamed
+        let old = wz("Lakta"); RegDeleteValueW(key, old.as_ptr());
+        let name = wz("Lamha");
+        if on {
+            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let val = wz(&format!("\"{}\" --hidden", exe));
+            RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, val.as_ptr() as *const u8, (val.len() * 2) as u32);
+        } else {
+            RegDeleteValueW(key, name.as_ptr());
+        }
+        RegCloseKey(key);
+    }
+}
+pub fn local_offset_secs() -> i64 {
+    unsafe {
+        let mut l: SYSTEMTIME = std::mem::zeroed(); let mut u: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut l); GetSystemTime(&mut u);
+        let mut fl: FILETIME = std::mem::zeroed(); let mut fu: FILETIME = std::mem::zeroed();
+        SystemTimeToFileTime(&l, &mut fl); SystemTimeToFileTime(&u, &mut fu);
+        let a = ((fl.dwHighDateTime as i64) << 32) | fl.dwLowDateTime as i64;
+        let b = ((fu.dwHighDateTime as i64) << 32) | fu.dwLowDateTime as i64;
+        ((a - b) as f64 / 1e7).round() as i64
+    }
+}
+/// Ctrl+V pressed in the editor window (egui only reports pastes of text)
+pub fn ctrl_v_pressed(s: &Shared) -> bool {
+    static PREV: AtomicBool = AtomicBool::new(false);
+    unsafe {
+        let down = GetForegroundWindow() == editor(s) && (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 && (GetAsyncKeyState('V' as i32) as u16 & 0x8000) != 0;
+        let was = PREV.swap(down, Ordering::SeqCst);
+        down && !was
+    }
+}
+
+// ------------------------------------------------------------------ agent thread
+fn agent_main() {
+    unsafe {
+        let cls = wz(AGENT_CLASS);
+        let wc = WNDCLASSW { lpfnWndProc: Some(agent_proc), hInstance: hinst(), lpszClassName: cls.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&wc);
+        let title = wz("Lamha Agent");
+        let h = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst(), std::ptr::null());
+        AGENT.store(h as isize, Ordering::SeqCst);
+        add_tray(h);
+        register_hotkeys(h, true);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+}
+
+fn tray_data(h: HWND) -> NOTIFYICONDATAW {
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = h; nid.uID = 1;
+        nid
+    }
+}
+unsafe fn add_tray(h: HWND) {
+    let mut nid = tray_data(h);
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    let mut icon = LoadIconW(hinst(), 1 as *const u16);
+    if icon.is_null() { icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION); }
+    nid.hIcon = icon;
+    let tip: Vec<u16> = crate::i18n::raw("Lamha - screen capture").encode_utf16().collect();
+    nid.szTip[..tip.len()].copy_from_slice(&tip);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+unsafe fn balloon(h: HWND, text: &str) {
+    let mut nid = tray_data(h);
+    nid.uFlags = NIF_INFO;
+    let t: Vec<u16> = text.encode_utf16().take(250).collect();
+    nid.szInfo[..t.len()].copy_from_slice(&t);
+    let title: Vec<u16> = crate::i18n::raw("Lamha").encode_utf16().collect();
+    nid.szInfoTitle[..title.len()].copy_from_slice(&title);
+    nid.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    let s = s.trim(); if s.is_empty() { return None; }
+    let mut mods = 0u32; let mut vk = 0u32;
+    for part in s.split('+').map(|p| p.trim().to_lowercase()) {
+        match part.as_str() {
+            "ctrl" | "control" => mods |= MOD_CONTROL, "shift" => mods |= MOD_SHIFT, "alt" => mods |= MOD_ALT, "win" => mods |= MOD_WIN,
+            "printscreen" | "prtsc" | "print" => vk = VK_SNAPSHOT as u32,
+            "space" => vk = VK_SPACE as u32, "tab" => vk = VK_TAB as u32, "insert" | "ins" => vk = VK_INSERT as u32, "delete" | "del" => vk = VK_DELETE as u32,
+            "home" => vk = VK_HOME as u32, "end" => vk = VK_END as u32, "pageup" => vk = VK_PRIOR as u32, "pagedown" => vk = VK_NEXT as u32,
+            "pause" => vk = VK_PAUSE as u32, "scrolllock" => vk = VK_SCROLL as u32,
+            p if p.len() == 1 => { let c = p.chars().next().unwrap().to_ascii_uppercase(); if c.is_ascii_alphanumeric() { vk = c as u32; } }
+            p if p.starts_with('f') && p[1..].parse::<u32>().is_ok() => { let n = p[1..].parse::<u32>().unwrap(); if (1..=24).contains(&n) { vk = VK_F1 as u32 + n - 1; } }
+            p if p.starts_with("num") && p[3..].parse::<u32>().is_ok() => { let n = p[3..].parse::<u32>().unwrap(); if n <= 9 { vk = VK_NUMPAD0 as u32 + n; } }
+            _ => return None,
+        }
+    }
+    if vk == 0 { None } else { Some((mods, vk)) }
+}
+const HK_NAMES: [&str; 6] = ["region", "full", "window", "scroll", "repeat", "paste"];
+fn name_unused() {}
+unsafe fn register_hotkeys(h: HWND, first: bool) {
+    for id in 1..=7 { UnregisterHotKey(h, id); }
+    let s = SHARED.get().unwrap().settings.lock().unwrap().clone();
+    let mut failed = Vec::new();
+    let mut status: Vec<(String, bool)> = Vec::new();
+    for (id, _name, key) in [(1, "region", s.hk_region.clone()), (2, "full screen", s.hk_full.clone()), (3, "window", s.hk_window.clone()), (4, "scrolling", s.hk_scroll.clone()), (5, "repeat", s.hk_repeat.clone()), (7, "paste", s.hk_paste.clone())] {
+        if key.trim().is_empty() { continue; }
+        match parse_hotkey(&key) {
+            Some((m, vk)) => { let ok = RegisterHotKey(h, id, m | MOD_NOREPEAT, vk) != 0; if !ok { failed.push(key.clone()); } status.push((HK_NAMES[if id == 7 { 5 } else { id as usize - 1 }].into(), ok)); }
+            None => { failed.push(key.clone()); status.push((HK_NAMES[if id == 7 { 5 } else { id as usize - 1 }].into(), false)); }
+        }
+    }
+    if s.prtsc != "none" && s.use_print_screen {
+        let ok = RegisterHotKey(h, 6, MOD_NOREPEAT, VK_SNAPSHOT as u32) != 0;
+        if !ok && !first { failed.push("Print Screen".into()); }
+        status.push(("prtsc".into(), ok));
+    }
+    let _ = name_unused();
+    *SHARED.get().unwrap().hk_status.lock().unwrap() = status;
+    if !failed.is_empty() { SHARED.get().unwrap().toast(crate::i18n::trf("These shortcuts are taken by another program: {}", &[&failed.join(", ")])); }
+}
+
+unsafe extern "system" fn agent_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+    let tb = *TASKBAR_CREATED.get_or_init(|| { let s = wz("TaskbarCreated"); RegisterWindowMessageW(s.as_ptr()) });
+    if msg == tb { add_tray(h); return 0; }
+    match msg {
+        WM_HOTKEY if wp == 7 => { open_clipboard_now(); 0 }
+        WM_HOTKEY => {
+            let pk = SHARED.get().unwrap().settings.lock().unwrap().prtsc.clone();
+            let kind = match (wp, pk.as_str()) {
+                (6, "full") => CaptureKind::Full, (6, "window") => CaptureKind::Window, (6, "scroll") => CaptureKind::Scroll, (6, _) => CaptureKind::Region,
+                (1, _) => CaptureKind::Region, (2, _) => CaptureKind::Full, (3, _) => CaptureKind::Window, (4, _) => CaptureKind::Scroll, _ => CaptureKind::Repeat };
+            do_capture(kind, 0); 0
+        }
+        WM_APP_CAPTURE => {
+            let kind = match wp { 1 => CaptureKind::Full, 2 => CaptureKind::Window, 3 => CaptureKind::Scroll, 4 => CaptureKind::Repeat, _ => CaptureKind::Region };
+            do_capture(kind, lp as u32); 0
+        }
+        WM_APP_HOTKEYS => { register_hotkeys(h, false); 0 }
+        WM_APP_SUSPEND => { if wp == 1 { for id in 1..=7 { UnregisterHotKey(h, id); } } else { register_hotkeys(h, false); } 0 }
+        WM_APP_NOTIFY => { let b = Box::from_raw(lp as *mut Vec<u16>); balloon(h, &String::from_utf16_lossy(&b[..b.len().saturating_sub(1)])); 0 }
+        WM_APP_QUIT => { let nid = tray_data(h); Shell_NotifyIconW(NIM_DELETE, &nid); PostQuitMessage(0); 0 }
+        WM_COPYDATA => {
+            let cds = &*(lp as *const COPYDATASTRUCT);
+            let sh = SHARED.get().unwrap();
+            if cds.dwData == 0x4C414B54 && cds.cbData > 0 {
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2));
+                for p in s.split('\n') {
+                    let p = std::path::PathBuf::from(p);
+                    if let Ok(i) = image::open(&p) { sh.push(Incoming { img: i.to_rgba8(), name: p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), path: Some(p.clone()), autosaved: false }); }
+                }
+            }
+            show_editor(sh); 1
+        }
+        WM_TRAY => {
+            let ev = (lp & 0xFFFF) as u32;
+            let sh = SHARED.get().unwrap();
+            if ev == WM_LBUTTONUP { show_editor(sh); }
+            if ev == NIN_BALLOONUSERCLICK { if let Some(p) = LAST_SAVED.lock().unwrap().clone() { reveal_file(&p); } }
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU { tray_menu(h); }
+            0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+fn open_clipboard_now() {
+    let sh = SHARED.get().unwrap();
+    if crate::platform::open_clipboard(sh) { show_editor(sh); }
+    else { unsafe { balloon(agent(), tx("There is no image in the clipboard")); } }
+}
+unsafe fn tray_menu(h: HWND) {
+    let m = CreatePopupMenu();
+    let s = SHARED.get().unwrap().settings.lock().unwrap().clone();
+    let items: [(usize, String); 10] = [
+        (1, format!("{}\t{}", tx("Capture region"), s.hk_region)), (2, format!("{}\t{}", tx("Full screen"), s.hk_full)), (3, format!("{}\t{}", tx("Window"), s.hk_window)),
+        (4, format!("{}\t{}", tx("Scrolling capture"), s.hk_scroll)), (5, tx("Region after 3 seconds").into()), (6, format!("{}\t{}", tx("Open image from clipboard"), s.hk_paste)), (9, tx("Open Lamha").into()), (10, tx("Open save folder").into()), (11, tx("Settings").into()), (99, tx("Exit").into()),
+    ];
+    for (id, t) in items.iter() {
+        if *id == 6 || *id == 9 || *id == 99 { AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null()); }
+        let wt = wz(t); AppendMenuW(m, MF_STRING, *id, wt.as_ptr());
+    }
+    let mut pt: POINT = std::mem::zeroed(); GetCursorPos(&mut pt);
+    SetForegroundWindow(h);
+    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null());
+    PostMessageW(h, WM_NULL, 0, 0);
+    DestroyMenu(m);
+    let sh = SHARED.get().unwrap();
+    match cmd {
+        1 => do_capture(CaptureKind::Region, 0), 2 => do_capture(CaptureKind::Full, 0), 3 => do_capture(CaptureKind::Window, 0),
+        4 => do_capture(CaptureKind::Scroll, 0), 5 => do_capture(CaptureKind::Region, 3),
+        6 => open_clipboard_now(),
+        9 => show_editor(sh),
+        10 => { let _ = std::fs::create_dir_all(&s.save_dir); let d = wz(&s.save_dir); let op = wz("open"); ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), d.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL); }
+        11 => { sh.open_settings.store(true, Ordering::SeqCst); show_editor(sh); }
+        99 => { sh.exit_req.store(true, Ordering::SeqCst); show_editor(sh); }
+        _ => {}
+    }
+}
+
+// ------------------------------------------------------------------ screen grabbing
+fn virtual_screen() -> RECT {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN); let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        RECT { left: x, top: y, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+    }
+}
+/// Raw BGRA pixels of a screen rectangle
+fn grab_bgra(r: RECT) -> (Vec<u8>, i32, i32) {
+    unsafe {
+        let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        let sdc = GetDC(std::ptr::null_mut());
+        let mdc = CreateCompatibleDC(sdc);
+        let bmp = CreateCompatibleBitmap(sdc, w, h);
+        let old = SelectObject(mdc, bmp);
+        BitBlt(mdc, 0, 0, w, h, sdc, r.left, r.top, SRCCOPY | CAPTUREBLT);
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        GetDIBits(mdc, bmp, 0, h as u32, buf.as_mut_ptr() as *mut c_void, &mut bi, DIB_RGB_COLORS);
+        SelectObject(mdc, old); DeleteObject(bmp); DeleteDC(mdc); ReleaseDC(std::ptr::null_mut(), sdc);
+        (buf, w, h)
+    }
+}
+fn bgra_to_image(buf: &[u8], w: i32, h: i32) -> RgbaImage {
+    let mut out = Vec::with_capacity(buf.len());
+    for p in buf.chunks_exact(4) { out.extend_from_slice(&[p[2], p[1], p[0], 255]); }
+    RgbaImage::from_raw(w as u32, h as u32, out).unwrap()
+}
+fn grab(r: RECT) -> RgbaImage { let (b, w, h) = grab_bgra(r); bgra_to_image(&b, w, h) }
+
+fn monitor_at(pt: POINT) -> RECT {
+    unsafe {
+        let m = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed(); mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(m, &mut mi); mi.rcMonitor
+    }
+}
+
+// ------------------------------------------------------------------ capture flow
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Action { Edit, Save, Copy, SaveCopy, Scroll, Default }
+fn default_action() -> Action {
+    Action::Default
+}
+
+fn do_capture(kind: CaptureKind, delay: u32) {
+    if BUSY.swap(true, Ordering::SeqCst) { return; }
+    let sh = SHARED.get().unwrap().clone();
+    unsafe {
+        let ed = editor(&sh);
+        let was_visible = !ed.is_null() && IsWindowVisible(ed) != 0 && IsIconic(ed) == 0;
+        if was_visible { ShowWindow(ed, SW_HIDE); std::thread::sleep(std::time::Duration::from_millis(280)); }
+        if delay > 0 { std::thread::sleep(std::time::Duration::from_secs(delay as u64)); }
+        let mut pt: POINT = std::mem::zeroed(); GetCursorPos(&mut pt);
+        let vs = virtual_screen();
+        let mut shot: Option<(Vec<u8>, i32, i32)> = None;
+        let last = *LAST_REGION.lock().unwrap();
+        let result: Option<(RECT, Action)> = match kind {
+            CaptureKind::Full => Some((monitor_at(pt), default_action())),
+            CaptureKind::Repeat if last.is_some() => Some((last.unwrap(), default_action())),
+            _ => {
+                let s = grab_bgra(vs);
+                let r = run_overlay(&s, vs, kind);
+                shot = Some(s);
+                r
+            }
+        };
+        let Some((r, action)) = result else {
+            if was_visible { ShowWindow(ed, SW_SHOW); }
+            BUSY.store(false, Ordering::SeqCst); return;
+        };
+        if action != Action::Scroll && kind != CaptureKind::Full { *LAST_REGION.lock().unwrap() = Some(r); }
+        let img = if action == Action::Scroll {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            scroll_capture(r)
+        } else if let Some((buf, w, _h)) = &shot {
+            // cut the selection from the frozen screenshot
+            let (x0, y0) = ((r.left - vs.left).max(0), (r.top - vs.top).max(0));
+            let (cw, ch) = ((r.right - r.left).min(*w - x0).max(1), (r.bottom - r.top).max(1));
+            let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+            for y in y0..(y0 + ch).min(vs.bottom - vs.top) {
+                let row = &buf[((y * w + x0) * 4) as usize..((y * w + x0 + cw) * 4) as usize];
+                for p in row.chunks_exact(4) { out.extend_from_slice(&[p[2], p[1], p[0], 255]); }
+            }
+            let rows = out.len() as i32 / (cw * 4);
+            if rows < 1 || cw < 2 { None } else { RgbaImage::from_raw(cw as u32, rows as u32, out) }
+        } else { Some(grab(r)) };
+        BUSY.store(false, Ordering::SeqCst);
+        let Some(img) = img else { if was_visible { ShowWindow(ed, SW_SHOW); } return; };
+        deliver(&sh, img, if action == Action::Scroll { default_action() } else { action }, was_visible);
+    }
+}
+
+fn deliver(sh: &Arc<Shared>, img: RgbaImage, action: Action, was_visible: bool) {
+    let name = format!("Screenshot_{}", crate::platform::stamp());
+    let s = sh.settings.lock().unwrap().clone();
+    let mut msgs = Vec::new();
+    // what to do: one button, or the choices ticked in the settings
+    let (edit, save, copy) = match action {
+        Action::Edit => (true, false, false), Action::Save => (false, true, false), Action::Copy => (false, false, true), Action::SaveCopy => (false, true, true),
+        Action::Default | Action::Scroll => { let none = !s.after_edit && !s.after_save && !s.after_copy; (s.after_edit || none, s.after_save, s.after_copy) }
+    };
+    if copy {
+        let data = arboard::ImageData { width: img.width() as usize, height: img.height() as usize, bytes: std::borrow::Cow::Borrowed(img.as_raw()) };
+        match arboard::Clipboard::new().and_then(|mut c| c.set_image(data)) { Ok(()) => msgs.push(tx("Image copied to the clipboard").to_string()), Err(e) => msgs.push(format!("{}: {}", tx("Copy failed"), e)) }
+    }
+    // saved when asked for, and also for every capture when automatic saving is on
+    let mut saved: Option<std::path::PathBuf> = None;
+    if save || s.auto_save {
+        match crate::platform::save_capture(sh, &img, &name) {
+            Ok(p) => { msgs.push(format!("{}: {}\n{}", tx("Saved"), p.display(), tx("Click here to open the folder"))); *LAST_SAVED.lock().unwrap() = Some(p.clone()); saved = Some(p); }
+            Err(e) => msgs.push(format!("{}: {}", tx("Could not save"), e)),
+        }
+    }
+    if edit {
+        if let Some(p) = &saved { sh.toast(format!("{}: {}", tx("Saved"), p.display())); }
+        let nm = saved.as_ref().and_then(|p| p.file_stem()).map(|x| x.to_string_lossy().to_string()).unwrap_or(name);
+        sh.push(Incoming { img, name: nm, autosaved: saved.is_some(), path: saved });
+        show_editor(sh);
+        return;
+    }
+    unsafe {
+        if was_visible { ShowWindow(editor(sh), SW_SHOW); }
+        balloon(agent(), &msgs.join("\n"));
+    }
+}
+
+// ------------------------------------------------------------------ scrolling capture
+/// share of almost-black pixels, sampled
+fn dark_share(img: &RgbaImage) -> f32 {
+    let (w, h) = img.dimensions();
+    let (mut n, mut dark) = (0u32, 0u32);
+    let step = ((w * h) / 4000).max(1) as usize;
+    for (i, p) in img.pixels().enumerate() {
+        if i % step != 0 { continue; }
+        n += 1;
+        if (p[0] as u32 + p[1] as u32 + p[2] as u32) < 24 { dark += 1; }
+    }
+    if n == 0 { 0.0 } else { dark as f32 / n as f32 }
+}
+/// Picture of the window under the region, drawn by the window itself (works for some
+/// hardware-accelerated windows that come out black from a screen copy)
+fn grab_printwindow(r: RECT) -> Option<RgbaImage> {
+    unsafe {
+        let c = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        let hw = GetAncestor(WindowFromPoint(c), GA_ROOT);
+        if hw.is_null() { return None; }
+        let mut wr: RECT = std::mem::zeroed(); GetWindowRect(hw, &mut wr);
+        let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+        if w <= 0 || h <= 0 { return None; }
+        let sdc = GetDC(std::ptr::null_mut());
+        let mdc = CreateCompatibleDC(sdc);
+        let bmp = CreateCompatibleBitmap(sdc, w, h);
+        let old = SelectObject(mdc, bmp);
+        let ok = PrintWindow(hw, mdc, PW_RENDERFULLCONTENT) != 0;
+        let mut bi: BITMAPINFO = std::mem::zeroed();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        GetDIBits(mdc, bmp, 0, h as u32, buf.as_mut_ptr() as *mut c_void, &mut bi, DIB_RGB_COLORS);
+        SelectObject(mdc, old); DeleteObject(bmp); DeleteDC(mdc); ReleaseDC(std::ptr::null_mut(), sdc);
+        if !ok { return None; }
+        let full = bgra_to_image(&buf, w, h);
+        let (x0, y0) = ((r.left - wr.left).max(0) as u32, (r.top - wr.top).max(0) as u32);
+        let (cw, ch) = (((r.right - r.left) as u32).min(w as u32 - x0.min(w as u32)), ((r.bottom - r.top) as u32).min(h as u32 - y0.min(h as u32)));
+        if cw < 2 || ch < 2 { return None; }
+        Some(image::imageops::crop_imm(&full, x0, y0, cw, ch).to_image())
+    }
+}
+struct ScrollLog(Option<std::fs::File>);
+impl ScrollLog {
+    fn new() -> ScrollLog {
+        let d = crate::config::config_dir(); let _ = std::fs::create_dir_all(&d);
+        ScrollLog(std::fs::File::create(d.join("scroll-log.txt")).ok())
+    }
+    fn line(&mut self, t: String) { use std::io::Write; if let Some(f) = &mut self.0 { let _ = writeln!(f, "{}", t); } }
+}
+
+// small "scrolling..." window, kept out of the pictures
+thread_local! { static PROG_TEXT: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) }; }
+unsafe extern "system" fn prog_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => { SCROLL_STOP.store(true, Ordering::SeqCst); 0 }
+        WM_SETCURSOR => { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND)); 1 }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(h, &mut ps);
+            let mut rc: RECT = std::mem::zeroed(); GetClientRect(h, &mut rc);
+            let br = CreateSolidBrush(0x00302620); FillRect(hdc, &rc, br); DeleteObject(br);
+            let hf = CreateFontW(-16, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wz("Segoe UI").as_ptr());
+            let of = SelectObject(hdc, hf);
+            SetBkMode(hdc, TRANSPARENT as i32); SetTextColor(hdc, 0x00FFFFFF);
+            PROG_TEXT.with(|t| { let t = t.borrow(); DrawTextW(hdc, t.as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | if crate::i18n::rtl() { DT_RTLREADING } else { 0 }); });
+            SelectObject(hdc, of); DeleteObject(hf);
+            EndPaint(h, &ps); 0
+        }
+        _ => DefWindowProcW(h, msg, wp, lp),
+    }
+}
+unsafe fn prog_window(r: RECT) -> HWND {
+    static REG: std::sync::Once = std::sync::Once::new();
+    let cls = wz("LamhaScrollProgress");
+    REG.call_once(|| { let wc = WNDCLASSW { lpfnWndProc: Some(prog_proc), hInstance: hinst(), lpszClassName: cls.as_ptr(), ..std::mem::zeroed() }; RegisterClassW(&wc); });
+    let (w, h) = (520, 40);
+    let m = monitor_at(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 });
+    let x = ((r.left + r.right) / 2 - w / 2).clamp(m.left, m.right - w);
+    // below the area when there is room, else above it, else in the top corner of the screen
+    let y = if r.bottom + h + 12 < m.bottom { r.bottom + 10 } else if r.top - h - 12 > m.top { r.top - h - 10 } else { m.top + 8 };
+    let x = if y == m.top + 8 { m.right - w - 8 } else { x };
+    let hw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls.as_ptr(), cls.as_ptr(), WS_POPUP, x, y, w, h, std::ptr::null_mut(), std::ptr::null_mut(), hinst(), std::ptr::null());
+    SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE);
+    ShowWindow(hw, SW_SHOWNOACTIVATE);
+    hw
+}
+unsafe fn prog_set(hw: HWND, t: String) {
+    PROG_TEXT.with(|p| *p.borrow_mut() = wz(&t));
+    InvalidateRect(hw, std::ptr::null(), 1);
+    pump();
+}
+unsafe fn pump() {
+    let mut msg: MSG = std::mem::zeroed();
+    while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
+}
+unsafe fn wait_pumping(ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end { pump(); std::thread::sleep(std::time::Duration::from_millis(15)); }
+}
+fn stop_pressed() -> bool { unsafe { SCROLL_STOP.load(Ordering::SeqCst) || (GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000) != 0 } }
+
+unsafe fn class_of(h: HWND) -> String {
+    if h.is_null() { return "-".into(); }
+    let mut cls = [0u16; 96];
+    let n = GetClassNameW(h, cls.as_mut_ptr(), 96) as usize;
+    String::from_utf16_lossy(&cls[..n])
+}
+/// How the page is moved down: 0 the real mouse wheel, 1 a wheel message to the window, 2 the Down key
+unsafe fn scroll_once(method: u8, notches: i32, target: HWND, root: HWND, at: POINT) -> String {
+    match method {
+        0 => {
+            SetCursorPos(at.x, at.y);
+            let mut inp: INPUT = std::mem::zeroed();
+            inp.r#type = INPUT_MOUSE;
+            inp.Anonymous.mi = MOUSEINPUT { dx: 0, dy: 0, mouseData: (-(WHEEL_DELTA as i32) * notches) as u32, dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: 0 };
+            let n = SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
+            if n == 1 { String::new() } else { format!(" sendinput failed {}", GetLastError()) }
+        }
+        1 => {
+            let delta = (-(WHEEL_DELTA as i32) * notches) as i16 as u16 as u32;
+            let wp = (delta << 16) as WPARAM;
+            let lp = (((at.y as u32 & 0xFFFF) << 16) | (at.x as u32 & 0xFFFF)) as LPARAM;
+            let ok = PostMessageW(target, WM_MOUSEWHEEL, wp, lp);
+            if ok != 0 { String::new() } else { format!(" postmessage failed {}", GetLastError()) }
+        }
+        _ => {
+            if GetForegroundWindow() != root { return " keys skipped: window not in front".into(); }
+            let presses = (notches.unsigned_abs() * 3).max(1);
+            let key = if notches >= 0 { VK_DOWN } else { VK_UP };
+            for _ in 0..presses {
+                let mut k: [INPUT; 2] = std::mem::zeroed();
+                k[0].r#type = INPUT_KEYBOARD; k[0].Anonymous.ki = KEYBDINPUT { wVk: key, wScan: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 };
+                k[1].r#type = INPUT_KEYBOARD; k[1].Anonymous.ki = KEYBDINPUT { wVk: key, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 };
+                SendInput(2, k.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+                wait_pumping(12);
+            }
+            String::new()
+        }
+    }
+}
+const METHOD_NAMES: [&str; 3] = ["wheel", "wheel message", "down key"];
+
+/// A frame of the area; a black frame after a good first one is taken again, or read from the window itself
+unsafe fn grab_scroll_frame(r: RECT, i: usize, first_dark: f32, use_pw: &mut bool, log: &mut ScrollLog) -> Option<RgbaImage> {
+    let mut f = if *use_pw { grab_printwindow(r).unwrap_or_else(|| grab(r)) } else { grab(r) };
+    let mut d = dark_share(&f);
+    if d > 0.97 && first_dark < 0.9 {
+        for k in 0..4 { wait_pumping(250); f = grab(r); d = dark_share(&f); log.line(format!("frame {} black, retry {} dark {:.2}", i, k, d)); if d < 0.97 { break; } }
+        if d > 0.97 { if let Some(pf) = grab_printwindow(r) { let pd = dark_share(&pf); log.line(format!("frame {} printwindow dark {:.2}", i, pd)); if pd < 0.97 { f = pf; d = pd; *use_pw = true; } } }
+        if d > 0.97 { log.line(format!("frame {} still black, skipped", i)); return None; }
+    }
+    Some(f)
+}
+
+fn scroll_capture(r: RECT) -> Option<RgbaImage> {
+    use crate::ops::Shift;
+    let s = SHARED.get().unwrap().settings.lock().unwrap().clone();
+    let mut log = ScrollLog::new();
+    log.line(format!("Lamha {}  scroll capture", env!("CARGO_PKG_VERSION")));
+    log.line(format!("area {} {} {} {}  size {}x{}  notches {} delay {} max {} manual {}", r.left, r.top, r.right, r.bottom, r.right - r.left, r.bottom - r.top, s.scroll_notches, s.scroll_delay_ms, s.scroll_max_frames, s.scroll_manual));
+    SCROLL_STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        let at = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        SetCursorPos(at.x, at.y);
+        let target = WindowFromPoint(at);
+        let root = if target.is_null() { target } else { GetAncestor(target, GA_ROOT) };
+        let dpi = if root.is_null() { 0 } else { GetDpiForWindow(root) };
+        log.line(format!("under the mouse: {} in {}  dpi {} ({}%)", class_of(target), class_of(root), dpi, dpi * 100 / 96));
+        // the wheel and the keys go to the window in front, so bring that window forward first
+        let front = if root.is_null() { 0 } else { SetForegroundWindow(root) };
+        log.line(format!("bring to front: {}  front now: {}", if front != 0 { "ok" } else { "refused" }, class_of(GetForegroundWindow())));
+        let prog = prog_window(r);
+        let label = |n: usize| crate::i18n::raw("Scrolling: {} screens. Click here or press Esc to stop.").replacen("{}", &n.to_string(), 1);
+        let manual_label = |n: usize| crate::i18n::raw("Scroll the window yourself, slowly: {} screens. Esc or click here when done.").replacen("{}", &n.to_string(), 1);
+        prog_set(prog, label(1));
+        wait_pumping(150);
+        let first = grab(r);
+        let first_dark = dark_share(&first);
+        log.line(format!("frame 0 {}x{} dark {:.2}", first.width(), first.height(), first_dark));
+        let mut frames = vec![first];
+        let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+        let mut use_pw = false;
+        let mut method: u8 = if s.scroll_manual { 3 } else { 0 };
+        let mut notches = s.scroll_notches.clamp(1, 15) as i32;
+        let (mut same, mut lost) = (0, 0);
+        let max = s.scroll_max_frames.max(2) as usize;
+        let mut i = 0usize;
+        // ---- automatic: the app scrolls
+        while method < 3 && frames.len() < max {
+            i += 1;
+            if stop_pressed() { log.line("stopped by user".into()); break; }
+            let note = scroll_once(method, notches, target, root, at);
+            wait_pumping(s.scroll_delay_ms as u64);
+            if stop_pressed() { log.line("stopped by user".into()); break; }
+            let Some(f) = grab_scroll_frame(r, i, first_dark, &mut use_pw, &mut log) else { lost += 1; if lost >= 3 { break; } continue };
+            let res = crate::ops::find_shift2(frames.last().unwrap(), &f);
+            log.line(format!("frame {} {} x{}{}  {:?}", i, METHOD_NAMES[method as usize], notches, note, res));
+            match res {
+                Shift::Same if frames.len() == 1 => {
+                    // nothing moved at all: try another way to scroll this window
+                    method += 1;
+                    if method == 2 && GetForegroundWindow() != root { method = 3; }
+                    if method < 3 { log.line(format!("nothing moved, trying {}", METHOD_NAMES[method as usize])); } else { log.line("nothing moved with any method".into()); }
+                }
+                Shift::Same => { same += 1; if same >= 2 { log.line("no more movement: end of the page".into()); break; } }
+                Shift::Moved { top, bot, s: sh, .. } => {
+                    same = 0; lost = 0;
+                    moves.push((top, bot, sh)); frames.push(f);
+                    prog_set(prog, label(frames.len()));
+                    // keep a good overlap: smaller steps when most of the view moved, bigger when little did
+                    let mid = frames[0].height() as usize - top - bot;
+                    if sh * 10 > mid * 6 && notches > 1 { notches -= 1; log.line(format!("big step, now x{}", notches)); }
+                    else if sh * 10 < mid * 2 && notches < 12 { notches += 1; log.line(format!("small step, now x{}", notches)); }
+                }
+                Shift::NoMatch { .. } => {
+                    lost += 1;
+                    if lost >= 4 { log.line("could not join the pictures, stopping".into()); break; }
+                    // probably moved past the overlap: go back and take smaller steps
+                    scroll_once(method, -notches, target, root, at);
+                    notches = (notches / 2).max(1);
+                    wait_pumping(s.scroll_delay_ms as u64);
+                    log.line(format!("no overlap found, went back, now x{}", notches));
+                    if notches == 1 && lost >= 2 { method = 3; log.line("switching to scroll-it-yourself".into()); }
+                }
+            }
+        }
+        // ---- by hand: the person scrolls, the app follows
+        if method >= 3 && !stop_pressed() && frames.len() < max {
+            log.line("scroll-it-yourself mode".into());
+            prog_set(prog, manual_label(frames.len()));
+            let mut idle = std::time::Instant::now();
+            let mut slow_note = false;
+            while frames.len() < max {
+                if stop_pressed() { log.line("stopped by user".into()); break; }
+                wait_pumping(110);
+                i += 1;
+                let Some(f) = grab_scroll_frame(r, i, first_dark, &mut use_pw, &mut log) else { continue };
+                match crate::ops::find_shift2(frames.last().unwrap(), &f) {
+                    Shift::Same => { if idle.elapsed().as_secs() > 25 { log.line("no movement for 25 s, finishing".into()); break; } }
+                    Shift::Moved { top, bot, s: sh, err } => {
+                        log.line(format!("frame {} by hand  moved {} (err {:.1})", i, sh, err));
+                        moves.push((top, bot, sh)); frames.push(f); idle = std::time::Instant::now();
+                        if slow_note { slow_note = false; }
+                        prog_set(prog, manual_label(frames.len()));
+                    }
+                    res @ Shift::NoMatch { .. } => {
+                        log.line(format!("frame {} by hand  {:?}", i, res));
+                        if !slow_note { slow_note = true; prog_set(prog, crate::i18n::raw("Too fast. Scroll back up a little, then go on slowly.").to_string()); }
+                    }
+                }
+            }
+        }
+        DestroyWindow(prog);
+        pump();
+        log.line(format!("joined {} screens", frames.len()));
+        let out = crate::ops::stitch_moves(&frames, &moves);
+        if let Some(o) = &out { log.line(format!("result {} x {}", o.width(), o.height())); }
+        out
+    }
+}
+
+// ------------------------------------------------------------------ selection overlay
+struct Ov {
+    vs: RECT, w: i32, h: i32, kind: CaptureKind,
+    bright: HBITMAP, dim: HBITMAP, back: HBITMAP,
+    sel: Option<RECT>, start: Option<POINT>, cur: POINT, hover: Option<RECT>, windows: Vec<RECT>,
+    bar: bool, buttons: Vec<(RECT, Option<Action>)>,
+    done: bool, result: Option<(RECT, Action)>,
+}
+thread_local! { static OV: RefCell<Option<Ov>> = const { RefCell::new(None) }; }
+
+unsafe fn make_dib(buf: &[u8], w: i32, h: i32, k: f32) -> HBITMAP {
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let hb = CreateDIBSection(std::ptr::null_mut(), &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    if !bits.is_null() {
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, buf.len());
+        if k >= 0.999 { dst.copy_from_slice(buf); } else { for (d, s) in dst.iter_mut().zip(buf) { *d = (*s as f32 * k) as u8; } }
+    }
+    hb
+}
+unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
+    let v = &mut *(lp as *mut Vec<RECT>);
+    if IsWindowVisible(h) == 0 || IsIconic(h) != 0 { return 1; }
+    let mut pid = 0u32; GetWindowThreadProcessId(h, &mut pid);
+    if pid == GetCurrentProcessId() { return 1; }
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as *mut c_void, 4);
+    if cloaked != 0 { return 1; }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(h, cls.as_mut_ptr(), 64) as usize;
+    let cname = String::from_utf16_lossy(&cls[..n]);
+    if cname == "Progman" || cname == "WorkerW" { return 1; }
+    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_TRANSPARENT != 0 { return 1; }
+    if GetWindowTextLengthW(h) == 0 && ex & WS_EX_TOOLWINDOW != 0 { return 1; }
+    let mut r: RECT = std::mem::zeroed();
+    if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut _ as *mut c_void, std::mem::size_of::<RECT>() as u32) != 0 { GetWindowRect(h, &mut r); }
+    if r.right - r.left > 20 && r.bottom - r.top > 20 { v.push(r); }
+    1
+}
+
+fn run_overlay(shot: &(Vec<u8>, i32, i32), vs: RECT, kind: CaptureKind) -> Option<(RECT, Action)> {
+    unsafe {
+        let (buf, w, h) = (&shot.0, shot.1, shot.2);
+        let mut windows: Vec<RECT> = Vec::new();
+        EnumWindows(Some(enum_cb), &mut windows as *mut _ as LPARAM);
+        // convert to overlay (client) coordinates
+        let windows: Vec<RECT> = windows.into_iter().map(|r| RECT { left: r.left - vs.left, top: r.top - vs.top, right: r.right - vs.left, bottom: r.bottom - vs.top }).collect();
+        let ov = Ov { vs, w, h, kind, bright: make_dib(buf, w, h, 1.0), dim: make_dib(buf, w, h, 0.55), back: make_dib(buf, w, h, 1.0), sel: None, start: None, cur: POINT { x: -1, y: -1 }, hover: None, windows, bar: false, buttons: Vec::new(), done: false, result: None };
+        OV.with(|o| *o.borrow_mut() = Some(ov));
+        static REG: std::sync::Once = std::sync::Once::new();
+        let cls = wz("LamhaOverlay");
+        REG.call_once(|| {
+            let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(ov_proc), hInstance: hinst(), lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_CROSS), ..std::mem::zeroed() };
+            RegisterClassW(&wc);
+        });
+        let title = wz("Lamha capture");
+        let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls.as_ptr(), title.as_ptr(), WS_POPUP, vs.left, vs.top, w, h, std::ptr::null_mut(), std::ptr::null_mut(), hinst(), std::ptr::null());
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd); SetFocus(hwnd);
+        let mut msg: MSG = std::mem::zeroed();
+        loop {
+            let done = OV.with(|o| o.borrow().as_ref().map(|v| v.done).unwrap_or(true));
+            if done { break; }
+            if GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) <= 0 { break; }
+            TranslateMessage(&msg); DispatchMessageW(&msg);
+        }
+        DestroyWindow(hwnd);
+        let ov = OV.with(|o| o.borrow_mut().take());
+        let ov = ov?;
+        DeleteObject(ov.bright); DeleteObject(ov.dim); DeleteObject(ov.back);
+        ov.result.map(|(r, a)| (RECT { left: r.left + vs.left, top: r.top + vs.top, right: r.right + vs.left, bottom: r.bottom + vs.top }, a))
+    }
+}
+
+fn norm(a: POINT, b: POINT) -> RECT { RECT { left: a.x.min(b.x), top: a.y.min(b.y), right: a.x.max(b.x) + 1, bottom: a.y.max(b.y) + 1 } }
+fn inside(r: &RECT, p: POINT) -> bool { p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom }
+
+unsafe fn finish(o: &mut Ov, action: Option<Action>) {
+    if let (Some(a), Some(s)) = (action, o.sel) { o.result = Some((s, a)); }
+    o.done = true;
+}
+unsafe fn layout_bar(o: &mut Ov) {
+    let Some(s) = o.sel else { return };
+    let labels: &[(&str, Option<Action>)] = &[("Edit", Some(Action::Edit)), ("Save", Some(Action::Save)), ("Copy", Some(Action::Copy)), ("Scroll", Some(Action::Scroll)), ("Cancel", None)];
+    let (bw, bh, gap) = (84, 34, 4);
+    let total = labels.len() as i32 * (bw + gap) - gap;
+    let mut x = (s.right - total).max(4).min(o.w - total - 4);
+    let mut y = s.bottom + 8;
+    if y + bh > o.h - 4 { y = s.top - bh - 8; }
+    if y < 4 { y = s.bottom - bh - 8; x = (s.right - total - 8).max(4); }
+    o.buttons = labels.iter().map(|(_, a)| { let r = RECT { left: x, top: y, right: x + bw, bottom: y + bh }; x += bw + gap; (r, *a) }).collect();
+}
+
+unsafe extern "system" fn ov_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+    let handled = OV.with(|cell| {
+        let Ok(mut g) = cell.try_borrow_mut() else { return None };
+        let Some(o) = g.as_mut() else { return None };
+        match msg {
+            WM_ERASEBKGND => Some(1),
+            WM_PAINT => { paint(h, o); Some(0) }
+            WM_SETCURSOR => { SetCursor(LoadCursorW(std::ptr::null_mut(), if o.bar && o.buttons.iter().any(|(r, _)| inside(r, o.cur)) { IDC_HAND } else { IDC_CROSS })); Some(1) }
+            WM_LBUTTONDOWN => {
+                if o.bar { if let Some((_, a)) = o.buttons.iter().find(|(r, _)| inside(r, pt)).cloned() { finish(o, a); return Some(0); } }
+                o.start = Some(pt); o.bar = false; o.sel = None;
+                SetCapture(h); InvalidateRect(h, std::ptr::null(), 0); Some(0)
+            }
+            WM_MOUSEMOVE => {
+                o.cur = pt;
+                if let Some(s) = o.start { if (pt.x - s.x).abs() > 3 || (pt.y - s.y).abs() > 3 { o.sel = Some(norm(s, pt)); } }
+                else if !o.bar { o.hover = o.windows.iter().find(|r| inside(r, pt)).copied(); }
+                InvalidateRect(h, std::ptr::null(), 0); Some(0)
+            }
+            WM_LBUTTONUP => {
+                let started = o.start.take();
+                if started.is_none() { return Some(0); }
+                if o.sel.is_none() {
+                    // a click: the window under the mouse, or the whole monitor
+                    o.sel = o.hover.or_else(|| { let m = monitor_at(POINT { x: pt.x + o.vs.left, y: pt.y + o.vs.top }); Some(RECT { left: m.left - o.vs.left, top: m.top - o.vs.top, right: m.right - o.vs.left, bottom: m.bottom - o.vs.top }) });
+                }
+                if let Some(s) = &mut o.sel { s.left = s.left.max(0); s.top = s.top.max(0); s.right = s.right.min(o.w); s.bottom = s.bottom.min(o.h); }
+                match o.kind {
+                    CaptureKind::Window => finish(o, Some(default_action())),
+                    CaptureKind::Scroll => finish(o, Some(Action::Scroll)),
+                    _ => { if SHARED.get().unwrap().settings.lock().unwrap().cap_bar { o.bar = true; layout_bar(o); } else { finish(o, Some(Action::Default)); } }
+                }
+                InvalidateRect(h, std::ptr::null(), 0); Some(0)
+            }
+            WM_LBUTTONDBLCLK => { if o.sel.is_some() { finish(o, Some(default_action())); } Some(0) }
+            WM_RBUTTONDOWN => { finish(o, None); Some(0) }
+            WM_KEYDOWN => {
+                let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                match wp as u16 {
+                    VK_ESCAPE => finish(o, None),
+                    VK_RETURN => {
+                        if o.sel.is_none() { let m = monitor_at(POINT { x: o.cur.x + o.vs.left, y: o.cur.y + o.vs.top }); o.sel = Some(RECT { left: m.left - o.vs.left, top: m.top - o.vs.top, right: m.right - o.vs.left, bottom: m.bottom - o.vs.top }); }
+                        finish(o, Some(default_action()))
+                    }
+                    k if ctrl && k == b'C' as u16 => finish(o, Some(Action::Copy)),
+                    k if ctrl && k == b'S' as u16 => finish(o, Some(Action::Save)),
+                    _ => {}
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    });
+    match msg {
+        WM_LBUTTONUP | WM_RBUTTONDOWN => { ReleaseCapture(); }
+        _ => {}
+    }
+    handled.unwrap_or_else(|| DefWindowProcW(h, msg, wp, lp))
+}
+
+unsafe fn paint(h: HWND, o: &mut Ov) {
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(h, &mut ps);
+    let mem = CreateCompatibleDC(hdc);
+    let old_back = SelectObject(mem, o.back);
+    let src = CreateCompatibleDC(hdc);
+    let old_src = SelectObject(src, o.dim);
+    BitBlt(mem, 0, 0, o.w, o.h, src, 0, 0, SRCCOPY);
+    SelectObject(src, o.bright);
+    let blue = 0x00FF8B3D; // BGR of #3D8BFF
+    let show = o.sel.or(if o.start.is_none() { o.hover } else { None });
+    if let Some(s) = show {
+        BitBlt(mem, s.left, s.top, s.right - s.left, s.bottom - s.top, src, s.left, s.top, SRCCOPY);
+        let pen = CreatePen(PS_SOLID, 2, blue);
+        let op = SelectObject(mem, pen); let ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
+        Rectangle(mem, s.left, s.top, s.right, s.bottom);
+        SelectObject(mem, op); SelectObject(mem, ob); DeleteObject(pen);
+        if o.sel.is_some() {
+            let label = wz(&format!("{} x {}", s.right - s.left, s.bottom - s.top));
+            let ly = if s.top > 26 { s.top - 24 } else { s.top + 4 };
+            let br = CreateSolidBrush(0x00302620);
+            let lr = RECT { left: s.left, top: ly, right: s.left + 110, bottom: ly + 20 };
+            FillRect(mem, &lr, br); DeleteObject(br);
+            SetBkMode(mem, TRANSPARENT as i32); SetTextColor(mem, 0x00FFFFFF);
+            TextOutW(mem, s.left + 6, ly + 2, label.as_ptr(), label.len() as i32 - 1);
+        }
+    }
+    if o.sel.is_none() && o.cur.x >= 0 {
+        let pen = CreatePen(PS_DOT, 1, blue);
+        let op = SelectObject(mem, pen);
+        MoveToEx(mem, 0, o.cur.y, std::ptr::null_mut()); LineTo(mem, o.w, o.cur.y);
+        MoveToEx(mem, o.cur.x, 0, std::ptr::null_mut()); LineTo(mem, o.cur.x, o.h);
+        SelectObject(mem, op); DeleteObject(pen);
+        // hint
+        let hint = wz(match o.kind {
+            CaptureKind::Window => tx("Click the window to capture   •   Esc to cancel"),
+            CaptureKind::Scroll => tx("Select the part that scrolls (or click a window)   •   Esc to cancel"),
+            _ => tx("Drag to select   •   Click a window   •   Enter = whole screen   •   Esc to cancel"),
+        });
+        let m = monitor_at(POINT { x: o.cur.x + o.vs.left, y: o.cur.y + o.vs.top });
+        let cx = (m.left + m.right) / 2 - o.vs.left;
+        let tr = RECT { left: cx - 360, top: m.top - o.vs.top + 14, right: cx + 360, bottom: m.top - o.vs.top + 46 };
+        let br = CreateSolidBrush(0x00302620); FillRect(mem, &tr, br); DeleteObject(br);
+        let hf = CreateFontW(-16, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wz("Segoe UI").as_ptr());
+        let ohf = SelectObject(mem, hf);
+        SetBkMode(mem, TRANSPARENT as i32); SetTextColor(mem, 0x00EEEEEE);
+        let mut r2 = tr; DrawTextW(mem, hint.as_ptr(), -1, &mut r2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | if crate::i18n::rtl() { DT_RTLREADING } else { 0 });
+        SelectObject(mem, ohf); DeleteObject(hf);
+    }
+    if o.bar {
+        let font = CreateFontW(-15, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wz("Segoe UI").as_ptr());
+        let of = SelectObject(mem, font);
+        for (i, (r, a)) in o.buttons.iter().enumerate() {
+            let hot = inside(r, o.cur);
+            let col = if i == 0 { 0x00F26D3D } else if hot { 0x00504640 } else { 0x00382F2B };
+            let br = CreateSolidBrush(col); FillRect(mem, r, br); DeleteObject(br);
+            SetBkMode(mem, TRANSPARENT as i32); SetTextColor(mem, 0x00FFFFFF);
+            let t = wz(match a { Some(Action::Edit) => tx("Edit"), Some(Action::Save) => tx("Save"), Some(Action::Copy) => tx("Copy"), Some(Action::Scroll) => tx("Scroll"), Some(Action::SaveCopy) => tx("Save and copy"), Some(Action::Default) => tx("Edit"), None => tx("Cancel") });
+            let mut rr = *r; DrawTextW(mem, t.as_ptr(), -1, &mut rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        SelectObject(mem, of); DeleteObject(font);
+    }
+    BitBlt(hdc, 0, 0, o.w, o.h, mem, 0, 0, SRCCOPY);
+    SelectObject(src, old_src); DeleteDC(src);
+    SelectObject(mem, old_back); DeleteDC(mem);
+    EndPaint(h, &ps);
+}
