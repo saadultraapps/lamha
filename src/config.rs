@@ -136,7 +136,7 @@ impl WinGeom {
 }
 
 /// Arabic unless chosen otherwise in the settings
-fn default_lang() -> String { "ar".into() }
+fn default_lang() -> String { "en".into() }
 
 // ------------------------------------------------------------------ recently saved files (last 10)
 static RECENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
