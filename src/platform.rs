@@ -91,7 +91,7 @@ fn civil(t: i64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 #[cfg(windows)]
-pub use crate::win::{open_url, http_get, swap_and_restart, update_balloon, hide_editor, local_offset_secs, open_file, request_capture, reveal_file, set_autostart, start, suspend_hotkeys, update_hotkeys};
+pub use crate::win::{error_box, os_version, open_url, http_get, swap_and_restart, update_balloon, hide_editor, local_offset_secs, open_file, request_capture, reveal_file, set_autostart, start, suspend_hotkeys, update_hotkeys};
 
 #[cfg(not(windows))]
 mod other {
@@ -122,6 +122,8 @@ mod other {
     }
     pub fn swap_and_restart(_exe: &std::path::Path, _new: &std::path::Path, _v: &str) -> Result<(), String> { Err("Updating works on Windows only".into()) }
     pub fn update_balloon(_v: &str) {}
+    pub fn error_box(t: &str) { eprintln!("{}", t); }
+    pub fn os_version() -> String { std::env::consts::OS.into() }
     pub fn open_url(u: &str) { let _ = std::process::Command::new("xdg-open").arg(u).spawn(); }
     pub fn hide_editor(_s: &Shared) {}
     pub fn show_editor(_s: &Shared) {}

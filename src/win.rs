@@ -59,8 +59,11 @@ pub fn forward_to_running(files: &[std::path::PathBuf]) -> bool {
         let data: Vec<u16> = joined.encode_utf16().collect();
         let cds = COPYDATASTRUCT { dwData: 0x4C414B54, cbData: (data.len() * 2) as u32, lpData: data.as_ptr() as *mut c_void };
         AllowSetForegroundWindow(ASFW_ANY);
-        SendMessageW(h, WM_COPYDATA, 0, &cds as *const _ as LPARAM);
-        true
+        // only hand over to a copy that answers; a hung or unreachable one must not stop this start
+        let mut res: usize = 0;
+        let ok = SendMessageTimeoutW(h, WM_COPYDATA, 0, &cds as *const _ as LPARAM, SMTO_ABORTIFHUNG | SMTO_BLOCK, 4000, &mut res) != 0 && res != 0;
+        crate::log(&format!("another copy found, handed over: {}", ok));
+        ok
     }
 }
 
@@ -288,6 +291,32 @@ pub fn swap_and_restart(exe: &std::path::Path, new: &std::path::Path, version: &
     }
     std::process::Command::new(exe).arg("--updated").spawn().map_err(|e| e.to_string())?;
     Ok(())
+}
+/// A message box from Windows itself, for when the window cannot be drawn
+pub fn error_box(text: &str) {
+    unsafe {
+        let (t, c) = (wz(text), wz(&crate::i18n::raw("Lamha")));
+        MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+    }
+}
+/// "Windows 11 23H2 (build 22631)" for the log
+pub fn os_version() -> String {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let path = wz("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut key) != 0 { return "Windows (unknown)".into(); }
+        let read = |name: &str| -> String {
+            let n = wz(name); let mut buf = [0u16; 128]; let mut len = (buf.len() * 2) as u32; let mut ty = 0u32;
+            if RegQueryValueExW(key, n.as_ptr(), std::ptr::null(), &mut ty, buf.as_mut_ptr() as *mut u8, &mut len) == 0 && ty == REG_SZ {
+                String::from_utf16_lossy(&buf[..(len as usize / 2)]).trim_end_matches('\0').to_string()
+            } else { String::new() }
+        };
+        let (build, disp, name) = (read("CurrentBuild"), read("DisplayVersion"), read("ProductName"));
+        RegCloseKey(key);
+        // Windows 11 still calls itself Windows 10 in ProductName
+        let name = if build.parse::<u32>().unwrap_or(0) >= 22000 { name.replace("Windows 10", "Windows 11") } else { name };
+        format!("{} {} (build {})", name, disp, build)
+    }
 }
 /// The Pictures folder as Windows knows it
 pub fn known_pictures() -> Option<std::path::PathBuf> {

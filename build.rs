@@ -9,8 +9,8 @@ fn main() {
     std::fs::write(&rc, format!(r#"1 ICON "{icon}"
 1 24 "{man}"
 1 VERSIONINFO
-FILEVERSION 2,9,1,0
-PRODUCTVERSION 2,9,1,0
+FILEVERSION 2,9,2,0
+PRODUCTVERSION 2,9,2,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -23,9 +23,9 @@ BEGIN
       VALUE "LegalCopyright", "(c) 2026 Saad Mahmoud"
       VALUE "Comments", "Developer: Saad Mahmoud, simplemason.sm@gmail.com"
       VALUE "InternalName", "Lamha"
-      VALUE "FileVersion", "2.9.1"
+      VALUE "FileVersion", "2.9.2"
       VALUE "ProductName", "Lamha"
-      VALUE "ProductVersion", "2.9.1"
+      VALUE "ProductVersion", "2.9.2"
       VALUE "OriginalFilename", "Lamha.exe"
     END
   END

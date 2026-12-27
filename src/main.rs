@@ -17,10 +17,57 @@ mod win;
 
 use std::sync::Arc;
 
+/// %LOCALAPPDATA%\Lamha\lamha.log: what happened at start, so a start that fails can be explained
+pub fn log_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    base.join("Lamha").join("lamha.log")
+}
+pub fn log(line: &str) {
+    use std::io::Write;
+    let p = log_path();
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    // keep it small
+    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = std::fs::remove_file(&p); }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{} [{}] {}", platform::stamp(), std::process::id(), line);
+    }
+}
+
+/// The two ways to draw the window: OpenGL (glow) and Direct3D 12 (wgpu). The one that worked last is kept.
+fn renderer_file() -> std::path::PathBuf { config::config_dir().join("renderer.txt") }
+
+fn native_options(vp: eframe::egui::ViewportBuilder, wgpu: bool) -> eframe::NativeOptions {
+    let mut o = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    if wgpu {
+        use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+        let mut setup = WgpuSetupCreateNew::default();
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
+        // any graphics card first; with none, Windows' software renderer (WARP) still draws the window
+        setup.native_adapter_selector = Some(Arc::new(|adapters, _surface| {
+            use eframe::wgpu::DeviceType::*;
+            let rank = |a: &eframe::wgpu::Adapter| match a.get_info().device_type { DiscreteGpu => 0, IntegratedGpu => 1, VirtualGpu => 2, Other => 3, Cpu => 4 };
+            let best = adapters.iter().min_by_key(|a| rank(a)).cloned().ok_or_else(|| "no graphics adapter".to_string())?;
+            log(&format!("drawing with {:?} on {} ({:?})", best.get_info().backend, best.get_info().name, best.get_info().device_type));
+            Ok(best)
+        }));
+        o.renderer = eframe::Renderer::Wgpu;
+        o.wgpu_options = WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() };
+    } else {
+        o.renderer = eframe::Renderer::Glow;
+    }
+    o
+}
+
 fn main() {
     #[cfg(windows)]
     win::init_dpi();
     let args: Vec<String> = std::env::args().collect();
+    // a crash is written to the log instead of the program just disappearing
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
+        let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
+        log(&format!("PANIC in {}: {}{}", std::thread::current().name().unwrap_or("thread"), msg, loc));
+    }));
     #[cfg(windows)]
     if args.len() > 3 && args[1] == "--install-update" { std::process::exit(win::install_update(&args[2], &args[3])); }
     if args.len() > 2 && args[1] == "--selftest" {
@@ -28,12 +75,14 @@ fn main() {
         println!("{:?}", r);
         return;
     }
+    log(&format!("start Lamha {} on {}, args {:?}", env!("CARGO_PKG_VERSION"), platform::os_version(), &args[1..]));
     let files: Vec<std::path::PathBuf> = args.iter().skip(1).map(std::path::PathBuf::from).filter(|p| p.exists() && app::is_image(p)).collect();
     #[cfg(windows)]
     {
         // a second start hands its files to the running copy and exits
-        if args.iter().any(|a| a == "--updated") { win::wait_for_previous(); }
-        if win::forward_to_running(&files) { return; }
+        if args.iter().any(|a| a == "--updated" || a.starts_with("--renderer=")) { win::wait_for_previous(); }
+        if win::forward_to_running(&files) { log("handed over to the copy that is already running, so this start ends"); return; }
+        log("no other copy is running");
     }
     let hidden = args.iter().any(|a| a == "--hidden");
     let settings = config::Settings::load();
@@ -44,7 +93,9 @@ fn main() {
     for f in &files {
         if let Ok(i) = image::open(f) { shared.push(platform::Incoming { img: i.to_rgba8(), name: f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), path: Some(f.clone()), autosaved: false }); }
     }
+    log(&format!("settings loaded, start hidden: {}", hidden));
     platform::start(shared.clone());
+    log("tray icon and shortcuts ready");
     update::cleanup();
     if args.iter().any(|a| a == "--updated") { shared.toast(i18n::raw("Lamha was updated to version {}").replacen("{}", env!("CARGO_PKG_VERSION"), 1)); }
     // a quiet look for a newer version, a little after starting
@@ -63,10 +114,46 @@ fn main() {
     // a hidden window is maximised when it is first shown (see show_editor)
     if g.known && g.max && !hidden { vp = vp.with_maximized(true); }
     if let Some(i) = icon { vp = vp.with_icon(i); }
-    let opts = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    // which way to draw: named on the command line after a failed try, else the one that worked last, else OpenGL
+    let forced = args.iter().find_map(|a| a.strip_prefix("--renderer=")).map(|s| s.to_string());
+    let saved = std::fs::read_to_string(renderer_file()).ok().map(|s| s.trim().to_string());
+    let use_wgpu = forced.as_deref().or(saved.as_deref()) == Some("wgpu");
+    let name = if use_wgpu { "wgpu" } else { "glow" };
+    log(&format!("opening the window with {}", name));
     let s2 = shared.clone();
-    let _ = eframe::run_native("Lamha", opts, Box::new(move |cc| Ok(Box::new(app::LamhaApp::new(cc, s2, hidden)))));
+    let opts = native_options(vp, use_wgpu);
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st2 = started.clone();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native("Lamha", opts, Box::new(move |cc| { st2.store(true, std::sync::atomic::Ordering::SeqCst); Ok(Box::new(app::LamhaApp::new(cc, s2, hidden))) }))
+    }));
+    let err: Option<String> = match res {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(p) => Some(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "crash".into())),
+    };
     shared.quit.store(true, std::sync::atomic::Ordering::SeqCst);
     #[cfg(windows)]
     win::shutdown();
+    match err {
+        None => {
+            if started.load(std::sync::atomic::Ordering::SeqCst) { let _ = std::fs::write(renderer_file(), name); }
+            log("closed normally");
+        }
+        Some(e) => {
+            log(&format!("could not open the window with {}: {}", name, e));
+            // try the other way once, in a fresh copy (a window system can be set up only once per program)
+            if forced.is_none() {
+                let other = if use_wgpu { "glow" } else { "wgpu" };
+                log(&format!("starting again with {}", other));
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut rest: Vec<String> = args.iter().skip(1).filter(|a| *a != "--updated").cloned().collect();
+                    rest.push(format!("--renderer={}", other));
+                    if std::process::Command::new(exe).args(rest).spawn().is_ok() { return; }
+                }
+            }
+            let _ = std::fs::remove_file(renderer_file());
+            platform::error_box(&format!("{}\n\n{}\n\n{}\n{}", i18n::raw("Lamha could not open its window."), e, i18n::raw("Details are saved in:"), log_path().display()));
+        }
+    }
 }
