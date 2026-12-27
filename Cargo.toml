@@ -24,7 +24,7 @@ raw-window-handle = "0.6"
 wgpu = { version = "27", default-features = false, features = ["gles", "vulkan"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_Storage_Xps", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_Com"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_Storage_Xps", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
 
 [features]
 # Windows 10 and 11: also draw with Direct3D 12. The Windows 7 build leaves it out (Windows 7 has no Direct3D 12).

@@ -11,7 +11,7 @@ use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetModuleHandleExW, GetModuleFileNameW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::SystemInformation::GetSystemTime;
@@ -314,6 +314,27 @@ pub fn swap_and_restart(exe: &std::path::Path, new: &std::path::Path, version: &
     }
     std::process::Command::new(exe).arg("--updated").spawn().map_err(|e| e.to_string())?;
     Ok(())
+}
+/// A hard crash (not a Rust panic) writes its code and the place in the program to the log before Windows reports it
+pub fn log_crashes() {
+    unsafe extern "system" fn filter(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+        let rec = &*(*info).ExceptionRecord;
+        let addr = rec.ExceptionAddress as usize;
+        let mut module: HMODULE = std::ptr::null_mut();
+        let mut name = [0u16; 260];
+        let mut base = 0usize;
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut module) != 0 {
+            let n = GetModuleFileNameW(module, name.as_mut_ptr(), 260) as usize;
+            base = module as usize;
+            let path = String::from_utf16_lossy(&name[..n]);
+            crate::log(&format!("CRASH code {:#010x} at {} + {:#x} (address {:#x}), info {:?}", rec.ExceptionCode as u32, path, addr - base, addr, &rec.ExceptionInformation[..(rec.NumberParameters as usize).min(3)]));
+        } else {
+            crate::log(&format!("CRASH code {:#010x} at address {:#x}", rec.ExceptionCode as u32, addr));
+        }
+        let _ = base;
+        0 // EXCEPTION_CONTINUE_SEARCH: Windows still shows its own report
+    }
+    unsafe { windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(filter)); }
 }
 /// A message box from Windows itself, for when the window cannot be drawn
 pub fn error_box(text: &str) {

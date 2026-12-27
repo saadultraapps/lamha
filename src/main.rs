@@ -65,6 +65,8 @@ fn main() {
     #[cfg(windows)]
     win::init_dpi();
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    win::log_crashes();
     // a crash is written to the log instead of the program just disappearing
     std::panic::set_hook(Box::new(|info| {
         let loc = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
@@ -127,8 +129,15 @@ fn main() {
     let opts = native_options(vp, use_wgpu);
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st2 = started.clone();
+    log(&format!("asking Windows for the window ({}x{})", w, h));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eframe::run_native("Lamha", opts, Box::new(move |cc| { st2.store(true, std::sync::atomic::Ordering::SeqCst); Ok(Box::new(app::LamhaApp::new(cc, s2, hidden))) }))
+        eframe::run_native("Lamha", opts, Box::new(move |cc| {
+            st2.store(true, std::sync::atomic::Ordering::SeqCst);
+            log(&format!("window made, setting up the editor (OpenGL: {:?})", cc.gl.as_ref().map(|gl| unsafe { use eframe::glow::HasContext; (gl.get_parameter_string(eframe::glow::VERSION), gl.get_parameter_string(eframe::glow::RENDERER)) })));
+            let a = app::LamhaApp::new(cc, s2, hidden);
+            log("editor ready");
+            Ok(Box::new(a))
+        }))
     }));
     let err: Option<String> = match res {
         Ok(Ok(())) => None,

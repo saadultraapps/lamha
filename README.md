@@ -46,10 +46,7 @@ cd installer && makensis installer.nsi
 
 ```
 rustup toolchain install nightly -c rust-src
-cargo +nightly build --release -Z build-std=std,panic_unwind --target x86_64-win7-windows-gnu --no-default-features --features win7 --target-dir target-win7
-cp target-win7/x86_64-win7-windows-gnu/release/lamha.exe dist/Lamha-Win7.exe
-python3 tools/win7_fix_imports.py dist/Lamha-Win7.exe
-cd installer && makensis -DWIN7 installer.nsi
+tools/build-win7.sh
 ```
 
 Windows 7 releases use tags like `win7-v2.9.3` and files with `Win7` in the name; each build only updates from its own kind.

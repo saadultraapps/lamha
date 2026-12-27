@@ -116,6 +116,7 @@ pub struct LamhaApp {
     rclick: Option<(Instant, Pos2)>,
     rmenu: Option<Pos2>,
     last_title: String,
+    first_frame_logged: bool,
     set_tab: u8,
 }
 
@@ -152,7 +153,7 @@ impl LamhaApp {
             cp_text: String::new(), cp_below: true, cp_size: 4.0, cp_color: Rgba([30, 30, 34, 255]), cp_bg: Rgba::WHITE, cp_align: 1,
             m_sel: Vec::new(), m_dir: ops::MergeDir::Horizontal, m_cols: 2, m_gap: 20, m_pad: 0, m_bg: Some(Rgba::WHITE), m_equal: true,
             s_edit: s.clone(), s_msg: String::new(), rec_hk: None, sa_format: s.format.clone(), sa_dir: s.save_dir.clone(), sa_one_pdf: false,
-            started_hidden: hidden, first_frame: true, geom: crate::config::WinGeom::load(), geom_saved: (crate::config::WinGeom::load(), Instant::now()), rclick: None, rmenu: None, last_title: String::new(), set_tab: 0,
+            started_hidden: hidden, first_frame: true, geom: crate::config::WinGeom::load(), geom_saved: (crate::config::WinGeom::load(), Instant::now()), rclick: None, rmenu: None, last_title: String::new(), first_frame_logged: false, set_tab: 0,
         };
         app.make_icons(&cc.egui_ctx);
         app
@@ -522,6 +523,7 @@ impl eframe::App for LamhaApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] { visuals.panel_fill.to_normalized_gamma_f32() }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.geom.save(); }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.first_frame_logged { self.first_frame_logged = true; crate::log("first frame drawn"); }
         self.dark = ctx.theme() == egui::Theme::Dark;
         if self.first_frame {
             self.first_frame = false;
