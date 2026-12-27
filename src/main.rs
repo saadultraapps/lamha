@@ -12,6 +12,8 @@ mod selftest;
 mod text;
 mod ui;
 mod update;
+#[cfg(feature = "soft")]
+mod soft;
 #[cfg(windows)]
 mod win;
 
@@ -29,7 +31,7 @@ pub fn log(line: &str) {
     // keep it small
     if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) { let _ = std::fs::remove_file(&p); }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = writeln!(f, "{} [{}] {}", platform::stamp(), std::process::id(), line);
+        let _ = write!(f, "{} [{}] {}\r\n", platform::stamp(), std::process::id(), line);
     }
 }
 
@@ -122,26 +124,39 @@ fn main() {
     // which way to draw: named on the command line after a failed try, else the one that worked last, else OpenGL
     let forced = args.iter().find_map(|a| a.strip_prefix("--renderer=")).map(|s| s.to_string());
     let saved = std::fs::read_to_string(renderer_file()).ok().map(|s| s.trim().to_string());
-    let use_wgpu = forced.as_deref().or(saved.as_deref()) == Some("wgpu");
-    let name = if use_wgpu { "wgpu" } else { "glow" };
+    // OpenGL first; then Direct3D 12 on Windows 10/11, or the processor alone in the Windows 7 build
+    let mut order = vec!["glow"];
+    if cfg!(feature = "wgpu") { order.push("wgpu"); }
+    if cfg!(feature = "soft") { order.push("soft"); }
+    let pick = |n: Option<&str>| n.and_then(|n| order.iter().copied().find(|o| *o == n));
+    let name = pick(forced.as_deref()).or_else(|| pick(saved.as_deref())).unwrap_or("glow");
+    let use_wgpu = name == "wgpu";
     log(&format!("opening the window with {}", name));
     let s2 = shared.clone();
+    #[cfg(feature = "soft")]
+    let soft_vp = vp.clone();
     let opts = native_options(vp, use_wgpu);
     let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st2 = started.clone();
     log(&format!("asking Windows for the window ({}x{})", w, h));
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+        #[cfg(feature = "soft")]
+        if name == "soft" {
+            let r = soft::run(soft_vp, s2.clone(), hidden);
+            if r.is_ok() { st2.store(true, std::sync::atomic::Ordering::SeqCst); }
+            return r;
+        }
         eframe::run_native("Lamha", opts, Box::new(move |cc| {
             st2.store(true, std::sync::atomic::Ordering::SeqCst);
             log(&format!("window made, setting up the editor (OpenGL: {:?})", cc.gl.as_ref().map(|gl| unsafe { use eframe::glow::HasContext; (gl.get_parameter_string(eframe::glow::VERSION), gl.get_parameter_string(eframe::glow::RENDERER)) })));
             let a = app::LamhaApp::new(cc, s2, hidden);
             log("editor ready");
             Ok(Box::new(a))
-        }))
+        })).map_err(|e| e.to_string())
     }));
     let err: Option<String> = match res {
         Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e.to_string()),
+        Ok(Err(e)) => Some(e),
         Err(p) => Some(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "crash".into())),
     };
     shared.quit.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -155,17 +170,22 @@ fn main() {
         Some(e) => {
             log(&format!("could not open the window with {}: {}", name, e));
             // try the other way once, in a fresh copy (a window system can be set up only once per program)
-            if forced.is_none() && cfg!(feature = "wgpu") {
-                let other = if use_wgpu { "glow" } else { "wgpu" };
+            // the next way in the list; each fresh copy moves one step on, so this ends
+            let next = order.iter().position(|o| *o == name).and_then(|i| order.get(i + 1)).copied();
+            if let Some(other) = next {
                 log(&format!("starting again with {}", other));
                 if let Ok(exe) = std::env::current_exe() {
-                    let mut rest: Vec<String> = args.iter().skip(1).filter(|a| *a != "--updated").cloned().collect();
+                    let mut rest: Vec<String> = args.iter().skip(1).filter(|a| *a != "--updated" && !a.starts_with("--renderer=")).cloned().collect();
                     rest.push(format!("--renderer={}", other));
                     if std::process::Command::new(exe).args(rest).spawn().is_ok() { return; }
                 }
             }
             let _ = std::fs::remove_file(renderer_file());
-            platform::error_box(&format!("{}\n\n{}\n\n{}\n{}", i18n::raw("Lamha could not open its window."), e, i18n::raw("Details are saved in:"), log_path().display()));
+            // a graphics card or driver that cannot draw the window gets a plain explanation
+            let low = e.to_lowercase();
+            let graphics = ["opengl", "glutin", "wgl", "egl", "wgpu", "adapter", "surface", "shader", "context"].iter().any(|k| low.contains(k));
+            let head = if graphics { i18n::raw("Lamha could not open because this PC's graphics card or its driver does not support the drawing method it needs (OpenGL 2.1 or newer). Updating the graphics card driver may help.") } else { i18n::raw("Lamha could not open its window.") };
+            platform::error_box(&format!("{}\n\n{}\n\n{}\n{}", head, e, i18n::raw("Details are saved in:"), log_path().display()));
         }
     }
 }

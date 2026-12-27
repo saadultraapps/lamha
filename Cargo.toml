@@ -18,6 +18,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
 raw-window-handle = "0.6"
+# drawing with the processor only, for PCs where OpenGL does not work (Windows 7 without a graphics driver)
+egui_software_backend = { version = "=0.0.2", default-features = false, optional = true }
+egui-winit = { version = "0.33", default-features = false, optional = true }
+winit = { version = "0.30", default-features = false, optional = true }
+softbuffer = { version = "0.4", default-features = false, optional = true }
 
 # for trying the second way of drawing on Linux during development
 [target.'cfg(not(windows))'.dependencies]
@@ -26,12 +31,19 @@ wgpu = { version = "27", default-features = false, features = ["gles", "vulkan"]
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_Storage_Xps", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
 
+# Changed copies of two libraries, so that older graphics drivers (OpenGL 2.1, like Intel HD on Windows 7)
+# get a window: see patches/README.md
+[patch.crates-io]
+eframe = { path = "patches/eframe" }
+glutin = { path = "patches/glutin" }
+
 [features]
 # Windows 10 and 11: also draw with Direct3D 12. The Windows 7 build leaves it out (Windows 7 has no Direct3D 12).
-default = ["wgpu"]
+default = ["wgpu", "soft"]
 wgpu = ["eframe/wgpu", "dep:wgpu"]
 # the Windows 7 build: its own update channel
-win7 = []
+win7 = ["soft"]
+soft = ["dep:egui_software_backend", "dep:egui-winit", "dep:winit", "dep:softbuffer"]
 
 [profile.release]
 opt-level = "z"
@@ -41,4 +53,5 @@ panic = "unwind"
 strip = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen"], optional = true }
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11"] }

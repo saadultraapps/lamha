@@ -127,15 +127,18 @@ const HL_PALETTE: [[u8; 3]; 6] = [[255, 235, 59], [166, 255, 77], [77, 255, 234]
 
 impl LamhaApp {
     pub fn new(cc: &eframe::CreationContext, shared: Arc<Shared>, hidden: bool) -> LamhaApp {
-        let _ = shared.ctx.set(cc.egui_ctx.clone());
+        use raw_window_handle::HasWindowHandle;
+        Self::create(&cc.egui_ctx, cc.window_handle().ok().map(|h| h.as_raw()), shared, hidden)
+    }
+    /// Set up the editor for a window, whichever way it is drawn
+    pub fn create(ctx: &egui::Context, handle: Option<raw_window_handle::RawWindowHandle>, shared: Arc<Shared>, hidden: bool) -> LamhaApp {
+        let _ = shared.ctx.set(ctx.clone());
         #[cfg(windows)]
-        {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(h) = cc.window_handle() { if let RawWindowHandle::Win32(w) = h.as_raw() { shared.editor_hwnd.store(w.hwnd.get(), std::sync::atomic::Ordering::SeqCst); } }
-        }
+        if let Some(raw_window_handle::RawWindowHandle::Win32(w)) = handle { shared.editor_hwnd.store(w.hwnd.get(), std::sync::atomic::Ordering::SeqCst); }
+        let _ = handle;
         let s = shared.settings.lock().unwrap().clone();
-        ui::setup_fonts(&cc.egui_ctx);
-        ui::apply_theme(&cc.egui_ctx, &s.theme);
+        ui::setup_fonts(ctx);
+        ui::apply_theme(ctx, &s.theme);
         let mut app = LamhaApp {
             shared, docs: Vec::new(), active: 0, tool: Tool::Select,
             st: Style {
@@ -155,7 +158,7 @@ impl LamhaApp {
             s_edit: s.clone(), s_msg: String::new(), rec_hk: None, sa_format: s.format.clone(), sa_dir: s.save_dir.clone(), sa_one_pdf: false,
             started_hidden: hidden, first_frame: true, geom: crate::config::WinGeom::load(), geom_saved: (crate::config::WinGeom::load(), Instant::now()), rclick: None, rmenu: None, last_title: String::new(), first_frame_logged: false, set_tab: 0,
         };
-        app.make_icons(&cc.egui_ctx);
+        app.make_icons(ctx);
         app
     }
     fn pal(&self) -> ui::Pal { ui::pal(self.dark) }
@@ -521,8 +524,14 @@ pub fn save_image(img: &RgbaImage, path: &Path, jpg_q: u8) -> Result<(), String>
 // ====================================================================== drawing the UI
 impl eframe::App for LamhaApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] { visuals.panel_fill.to_normalized_gamma_f32() }
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.geom.save(); }
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.exit(); }
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) { self.frame(ctx); }
+}
+
+impl LamhaApp {
+    pub fn exit(&mut self) { self.geom.save(); }
+    /// One frame of the editor
+    pub fn frame(&mut self, ctx: &egui::Context) {
         if !self.first_frame_logged { self.first_frame_logged = true; crate::log("first frame drawn"); }
         self.dark = ctx.theme() == egui::Theme::Dark;
         if self.first_frame {
