@@ -47,7 +47,28 @@ fn editor(sh: &Shared) -> HWND { sh.editor_hwnd.load(Ordering::SeqCst) as HWND }
 fn agent() -> HWND { AGENT.load(Ordering::SeqCst) as HWND }
 
 /// Must run before any window exists so all coordinates are real pixels
-pub fn init_dpi() { unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); } }
+/// A Windows function that older Windows (7, 8) does not have: looked up when needed instead of required at start
+unsafe fn user32_fn(name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
+    let m = wz("user32.dll");
+    let h = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(m.as_ptr());
+    if h.is_null() { return None; }
+    windows_sys::Win32::System::LibraryLoader::GetProcAddress(h, name.as_ptr())
+}
+pub fn init_dpi() {
+    unsafe {
+        // Windows 10: sharp at every screen scale; Windows 7/8: the older, whole-system way
+        if let Some(f) = user32_fn(b"SetProcessDpiAwarenessContext\0") {
+            let f: unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> BOOL = std::mem::transmute(f);
+            f(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        } else { SetProcessDPIAware(); }
+    }
+}
+unsafe fn dpi_for_window(h: HWND) -> u32 {
+    match user32_fn(b"GetDpiForWindow\0") {
+        Some(f) => { let f: unsafe extern "system" fn(HWND) -> u32 = std::mem::transmute(f); f(h) }
+        None => 96,
+    }
+}
 
 // ------------------------------------------------------------------ single instance
 pub fn forward_to_running(files: &[std::path::PathBuf]) -> bool {
@@ -217,6 +238,8 @@ pub fn http_get(url: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>
         let ses = WinHttpOpen(agent_name.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
         if ses.is_null() { return Err(format!("{} ({})", crate::i18n::raw("No internet connection"), GetLastError())); }
         WinHttpSetTimeouts(ses, 15000, 15000, 20000, 30000);
+        // Windows 7 does not turn on TLS 1.2 by itself, and GitHub needs it
+        if crate::update::WIN7 { let p: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1; WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &p as *const u32 as *const c_void, 4); }
         let close = |h: *mut c_void| { if !h.is_null() { WinHttpCloseHandle(h); } };
         let wh = wz(host);
         let con = WinHttpConnect(ses, wh.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -783,7 +806,7 @@ fn scroll_capture(r: RECT) -> Option<RgbaImage> {
         SetCursorPos(at.x, at.y);
         let target = WindowFromPoint(at);
         let root = if target.is_null() { target } else { GetAncestor(target, GA_ROOT) };
-        let dpi = if root.is_null() { 0 } else { GetDpiForWindow(root) };
+        let dpi = if root.is_null() { 0 } else { dpi_for_window(root) };
         log.line(format!("under the mouse: {} in {}  dpi {} ({}%)", class_of(target), class_of(root), dpi, dpi * 100 / 96));
         // the wheel and the keys go to the window in front, so bring that window forward first
         let front = if root.is_null() { 0 } else { SetForegroundWindow(root) };

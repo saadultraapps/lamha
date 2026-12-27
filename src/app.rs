@@ -978,7 +978,7 @@ impl LamhaApp {
             ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(logo.id(), vec2(64.0, 64.0))));
             ui::column(ui, |ui| {
                 ui.label(egui::RichText::new(if i18n::rtl() { i18n::vis("لمحة") } else { "Lamha".into() }).font(ui::bold(20.0)).color(p.accent));
-                ui.label(egui::RichText::new(format!("{}  {}", tr("Screen capture and image editor for Windows"), env!("CARGO_PKG_VERSION"))).color(p.text2));
+                ui.label(egui::RichText::new(format!("{}  {}", tr("Screen capture and image editor for Windows"), crate::update::VERSION_LABEL)).color(p.text2));
             });
         });
         ui.add_space(4.0);
@@ -1446,7 +1446,7 @@ impl LamhaApp {
             match &st {
                 UpState::Available(r) => {
                     ui.label(egui::RichText::new(i18n::trf("Version {} is available", &[&r.version])).font(ui::bold(16.0)).color(p.accent));
-                    ui.label(egui::RichText::new(i18n::trf("You have version {}.", &[&env!("CARGO_PKG_VERSION")])).color(p.text2));
+                    ui.label(egui::RichText::new(i18n::trf("You have version {}.", &[&crate::update::VERSION_LABEL])).color(p.text2));
                     if !r.notes.trim().is_empty() {
                         ui.add_space(4.0);
                         egui::Frame::new().fill(p.panel2).corner_radius(6).inner_margin(8).show(ui, |ui| { ui.set_width(400.0); egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| { ui.label(i18n::vis(r.notes.trim())); }); });
@@ -1472,7 +1472,7 @@ impl LamhaApp {
                 UpState::Restarting => { ui.label(tr("Starting the new version…")); }
                 UpState::Checking { .. } => { ui.label(tr("Checking…")); }
                 UpState::UpToDate => {
-                    ui.label(i18n::trf("You have the latest version ({})", &[&env!("CARGO_PKG_VERSION")]));
+                    ui.label(i18n::trf("You have the latest version ({})", &[&crate::update::VERSION_LABEL]));
                     if ui::button(ui, tr("Close")).clicked() { *close = true; }
                 }
                 UpState::Failed(e) => {
@@ -2652,10 +2652,10 @@ impl LamhaApp {
                     if ui.add_enabled(!busy, egui::Button::new(tr("Check now"))).clicked() { crate::update::check(&self.shared, true); }
                     let t = match st {
                         crate::update::UpState::Checking { .. } => tr("Checking…").to_string(),
-                        crate::update::UpState::UpToDate => i18n::trf("You have the latest version ({})", &[&env!("CARGO_PKG_VERSION")]),
+                        crate::update::UpState::UpToDate => i18n::trf("You have the latest version ({})", &[&crate::update::VERSION_LABEL]),
                         crate::update::UpState::Available(r) => i18n::trf("Version {} is available", &[&r.version]),
                         crate::update::UpState::Failed(e) => format!("{} {}", tr("Could not check:"), e),
-                        _ => i18n::trf("This is version {}", &[&env!("CARGO_PKG_VERSION")]),
+                        _ => i18n::trf("This is version {}", &[&crate::update::VERSION_LABEL]),
                     };
                     ui.label(egui::RichText::new(t).color(p.text2));
                 });
@@ -2796,7 +2796,7 @@ impl LamhaApp {
                     *close = true;
                 }
                 if ui::button(ui, tr("Cancel")).clicked() { *close = true; }
-                ui.label(egui::RichText::new(format!("Lamha {}", env!("CARGO_PKG_VERSION"))).size(12.0).color(p.text2));
+                ui.label(egui::RichText::new(format!("Lamha {}", crate::update::VERSION_LABEL)).size(12.0).color(p.text2));
             });
         });
         if want_update { *close = true; self.shared.update_prompt.store(true, std::sync::atomic::Ordering::SeqCst); }

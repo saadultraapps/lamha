@@ -4,8 +4,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const REPO: &str = "saadultraapps/lamha";
-pub const API_LATEST: &str = "https://api.github.com/repos/saadultraapps/lamha/releases/latest";
-pub const PAGE: &str = "https://github.com/saadultraapps/lamha/releases/latest";
+/// Recent releases. Each build looks only at its own kind: tags like v2.9.2 for Windows 10 and 11, win7-v2.9.2 for Windows 7.
+pub const API_LIST: &str = "https://api.github.com/repos/saadultraapps/lamha/releases?per_page=30";
+pub const PAGE: &str = "https://github.com/saadultraapps/lamha/releases";
+pub const WIN7: bool = cfg!(feature = "win7");
+#[cfg(feature = "win7")]
+pub const VERSION_LABEL: &str = concat!(env!("CARGO_PKG_VERSION"), "-win7");
+#[cfg(not(feature = "win7"))]
+pub const VERSION_LABEL: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release { pub version: String, pub notes: String, pub page: String, pub exe_url: String, pub exe_size: u64, pub sha256: Option<String> }
@@ -24,19 +30,27 @@ pub fn newer(remote: &str, local: &str) -> bool {
     false
 }
 
-/// The latest release as GitHub's API gives it. The program itself is the portable exe.
-pub fn parse_latest(json: &str) -> Option<Release> {
+/// The newest release of this build's own kind, from GitHub's list of releases
+pub fn pick_release(json: &str, win7: bool) -> Option<Release> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    v.as_array()?.iter().filter_map(|r| parse_one(r, win7)).fold(None, |best: Option<Release>, r| match &best { Some(b) if !newer(&r.version, &b.version) => best, _ => Some(r) })
+}
+/// One release, if it is of this build's kind. The program itself is the portable exe.
+fn parse_one(v: &serde_json::Value, win7: bool) -> Option<Release> {
     if v["draft"].as_bool() == Some(true) || v["prerelease"].as_bool() == Some(true) { return None; }
     let tag = v["tag_name"].as_str()?.to_string();
+    let t = tag.to_lowercase();
+    let ver = if win7 { t.strip_prefix("win7-")?.to_string() } else { if t.contains("win7") { return None; } t.clone() };
+    let ver = ver.trim_start_matches('v');
+    if !ver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) { return None; }
     let assets = v["assets"].as_array()?;
-    let exe = assets.iter().find(|a| { let n = a["name"].as_str().unwrap_or("").to_lowercase(); n.ends_with(".exe") && n.contains("portable") })?;
+    let exe = assets.iter().find(|a| { let n = a["name"].as_str().unwrap_or("").to_lowercase(); n.ends_with(".exe") && n.contains("portable") && n.contains("win7") == win7 })?;
     let url = exe["browser_download_url"].as_str()?.to_string();
     // only from GitHub itself
     if !url.starts_with(&format!("https://github.com/{}/releases/download/", REPO)) { return None; }
     let sha256 = exe["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(|s| s.to_lowercase());
     let notes: String = v["body"].as_str().unwrap_or("").chars().take(700).collect();
-    Some(Release { version: tag.trim_start_matches(['v', 'V']).to_string(), notes, page: v["html_url"].as_str().unwrap_or(PAGE).to_string(), exe_url: url, exe_size: exe["size"].as_u64().unwrap_or(0), sha256 })
+    Some(Release { version: ver.to_string(), notes, page: v["html_url"].as_str().unwrap_or(PAGE).to_string(), exe_url: url, exe_size: exe["size"].as_u64().unwrap_or(0), sha256 })
 }
 
 pub fn set(sh: &Shared, st: UpState) {
@@ -51,10 +65,10 @@ pub fn check(sh: &Arc<Shared>, manual: bool) {
     set(sh, UpState::Checking { manual });
     let sh = sh.clone();
     std::thread::spawn(move || {
-        let res = crate::platform::http_get(API_LATEST, &mut |_, _| {});
+        let res = crate::platform::http_get(API_LIST, &mut |_, _| {});
         let st = match res {
             Err(e) => UpState::Failed(e),
-            Ok(body) => match parse_latest(&String::from_utf8_lossy(&body)) {
+            Ok(body) => match pick_release(&String::from_utf8_lossy(&body), WIN7) {
                 Some(r) if newer(&r.version, env!("CARGO_PKG_VERSION")) => UpState::Available(r),
                 Some(_) => UpState::UpToDate,
                 None => UpState::Failed(crate::i18n::raw("No release with a program file was found on GitHub").into()),
@@ -160,25 +174,30 @@ mod tests {
         assert!(!newer("v2.8.1", "2.8.1"));
         assert!(!newer("2.8.0", "2.8.1"));
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        let j = r#"{"tag_name":"v2.9.0","draft":false,"prerelease":false,"body":"x","html_url":"https://github.com/saadultraapps/lamha/releases/tag/v2.9.0",
-          "assets":[{"name":"Lamha-Setup-2.9.0.exe","size":1,"browser_download_url":"https://github.com/saadultraapps/lamha/releases/download/v2.9.0/Lamha-Setup-2.9.0.exe"},
-                    {"name":"Lamha-Portable-2.9.0.exe","size":5000000,"digest":"sha256:ABC","browser_download_url":"https://github.com/saadultraapps/lamha/releases/download/v2.9.0/Lamha-Portable-2.9.0.exe"}]}"#;
-        let r = parse_latest(j).unwrap();
-        assert_eq!((r.version.as_str(), r.exe_size, r.sha256.as_deref()), ("2.9.0", 5000000, Some("abc")));
-        assert!(r.exe_url.ends_with("Lamha-Portable-2.9.0.exe"));
+        let rel = |tag: &str, file: &str| format!(r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"body":"x","html_url":"https://github.com/saadultraapps/lamha/releases/tag/{tag}",
+          "assets":[{{"name":"Lamha-Setup.exe","size":1,"browser_download_url":"https://github.com/saadultraapps/lamha/releases/download/{tag}/Lamha-Setup.exe"}},
+                    {{"name":"{file}","size":5000000,"digest":"sha256:ABC","browser_download_url":"https://github.com/saadultraapps/lamha/releases/download/{tag}/{file}"}}]}}"#);
+        let list = format!("[{},{},{}]", rel("win7-v2.9.4", "Lamha-Win7-Portable-2.9.4.exe"), rel("v2.9.3", "Lamha-Portable-2.9.3.exe"), rel("v2.9.2", "Lamha-Portable-2.9.2.exe"));
+        // each build sees only its own kind, whichever is newest
+        let r = pick_release(&list, false).unwrap();
+        assert_eq!((r.version.as_str(), r.exe_size, r.sha256.as_deref()), ("2.9.3", 5000000, Some("abc")));
+        assert!(r.exe_url.ends_with("Lamha-Portable-2.9.3.exe"));
+        let r = pick_release(&list, true).unwrap();
+        assert_eq!(r.version, "2.9.4");
+        assert!(r.exe_url.ends_with("Lamha-Win7-Portable-2.9.4.exe"));
+        assert!(pick_release(&format!("[{}]", rel("v2.9.3", "Lamha-Portable-2.9.3.exe")), true).is_none());
         // a file from anywhere else is refused
-        assert!(parse_latest(&j.replace("https://github.com/saadultraapps/lamha/releases/download/v2.9.0/Lamha-Portable", "https://evil.example/Lamha-Portable")).is_none());
+        assert!(pick_release(&list.replace("https://github.com/saadultraapps/lamha/releases/download/v2.9.3/Lamha-Portable", "https://evil.example/Lamha-Portable"), false).map(|r| r.version) == Some("2.9.2".into()));
     }
 }
-
 #[cfg(test)]
 mod live {
     /// cargo test --release live_release -- --ignored : reads the real latest release and checks its program file
     #[test]
     #[ignore]
     fn live_release() {
-        let body = crate::platform::http_get(super::API_LATEST, &mut |_, _| {}).unwrap();
-        let r = super::parse_latest(&String::from_utf8_lossy(&body)).expect("release");
+        let body = crate::platform::http_get(super::API_LIST, &mut |_, _| {}).unwrap();
+        let r = super::pick_release(&String::from_utf8_lossy(&body), false).expect("release");
         eprintln!("latest {} newer than 2.8.0: {}", r.version, super::newer(&r.version, "2.8.0"));
         let data = crate::platform::http_get(&r.exe_url, &mut |_, _| {}).unwrap();
         assert_eq!(data.len() as u64, r.exe_size);

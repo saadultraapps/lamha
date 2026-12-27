@@ -38,6 +38,9 @@ fn renderer_file() -> std::path::PathBuf { config::config_dir().join("renderer.t
 
 fn native_options(vp: eframe::egui::ViewportBuilder, wgpu: bool) -> eframe::NativeOptions {
     let mut o = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    #[cfg(not(feature = "wgpu"))]
+    let _ = wgpu;
+    #[cfg(feature = "wgpu")]
     if wgpu {
         use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
         let mut setup = WgpuSetupCreateNew::default();
@@ -52,9 +55,9 @@ fn native_options(vp: eframe::egui::ViewportBuilder, wgpu: bool) -> eframe::Nati
         }));
         o.renderer = eframe::Renderer::Wgpu;
         o.wgpu_options = WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() };
-    } else {
-        o.renderer = eframe::Renderer::Glow;
+        return o;
     }
+    o.renderer = eframe::Renderer::Glow;
     o
 }
 
@@ -75,7 +78,7 @@ fn main() {
         println!("{:?}", r);
         return;
     }
-    log(&format!("start Lamha {} on {}, args {:?}", env!("CARGO_PKG_VERSION"), platform::os_version(), &args[1..]));
+    log(&format!("start Lamha {} on {}, args {:?}", update::VERSION_LABEL, platform::os_version(), &args[1..]));
     let files: Vec<std::path::PathBuf> = args.iter().skip(1).map(std::path::PathBuf::from).filter(|p| p.exists() && app::is_image(p)).collect();
     #[cfg(windows)]
     {
@@ -97,7 +100,7 @@ fn main() {
     platform::start(shared.clone());
     log("tray icon and shortcuts ready");
     update::cleanup();
-    if args.iter().any(|a| a == "--updated") { shared.toast(i18n::raw("Lamha was updated to version {}").replacen("{}", env!("CARGO_PKG_VERSION"), 1)); }
+    if args.iter().any(|a| a == "--updated") { shared.toast(i18n::raw("Lamha was updated to version {}").replacen("{}", update::VERSION_LABEL, 1)); }
     // a quiet look for a newer version, a little after starting
     if shared.settings.lock().unwrap().check_updates {
         let s3 = shared.clone();
@@ -143,7 +146,7 @@ fn main() {
         Some(e) => {
             log(&format!("could not open the window with {}: {}", name, e));
             // try the other way once, in a fresh copy (a window system can be set up only once per program)
-            if forced.is_none() {
+            if forced.is_none() && cfg!(feature = "wgpu") {
                 let other = if use_wgpu { "glow" } else { "wgpu" };
                 log(&format!("starting again with {}", other));
                 if let Ok(exe) = std::env::current_exe() {

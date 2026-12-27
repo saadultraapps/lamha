@@ -8,13 +8,21 @@ SetCompressorDictSize 64
 !include "x64.nsh"
 
 !define APPNAME "Lamha"
-!define APPVER "2.9.2"
+!define APPVER "2.9.3"
 !define SRC "..\dist"
+; makensis -DWIN7 installer.nsi builds the Windows 7 installer from dist\Lamha-Win7.exe
+!ifdef WIN7
+  !define EXENAME "Lamha-Win7.exe"
+  !define OUTNAME "Lamha-Win7-Setup"
+!else
+  !define EXENAME "Lamha.exe"
+  !define OUTNAME "Lamha-Setup"
+!endif
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lamha"
 !define OLDKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lakta"
 
 Name "Lamha - لمحة"
-OutFile "..\out\Lamha-Setup-${APPVER}.exe"
+OutFile "..\out\${OUTNAME}-${APPVER}.exe"
 ; for every user of the computer, in Program Files, unless the folder is changed on the folder page
 InstallDir "$PROGRAMFILES64\Lamha"
 InstallDirRegKey HKLM "Software\Lamha" "InstallDir"
@@ -101,7 +109,7 @@ Section "Lamha" SecMain
   SetShellVarContext all
   Delete "$INSTDIR\Lamha.old.exe"
   SetOutPath "$INSTDIR"
-  File "${SRC}\Lamha.exe"
+  File "/oname=Lamha.exe" "${SRC}\${EXENAME}"
   WriteUninstaller "$INSTDIR\Uninstall Lamha.exe"
   CreateShortcut "$SMPROGRAMS\Lamha - لمحة.lnk" "$INSTDIR\Lamha.exe" "" "$INSTDIR\Lamha.exe" 0
   CreateShortcut "$DESKTOP\Lamha - لمحة.lnk" "$INSTDIR\Lamha.exe" "" "$INSTDIR\Lamha.exe" 0
