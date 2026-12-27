@@ -250,6 +250,8 @@ const AR: &[(&str, &str)] = &[
     ("Right mouse button", "زر الماوس الأيمن"), ("One click on the picture", "ضغطة واحدة على الصورة"), ("Menu of all tools", "قائمة كل الأدوات"), ("Back to Select", "الرجوع لأداة التحديد"), ("Nothing", "لا شيء"),
     ("Double click switches to", "الضغط مرتين يختار"), ("A double click with the left button applies crop, rotate, canvas size and corner crop, like Enter.", "الضغط مرتين بالزر الأيسر يطبّق القص والتدوير وحجم المساحة وقص الزوايا، مثل Enter."),
     ("Select and view", "التحديد والعرض"), ("Draw and write", "الرسم والكتابة"), ("Hide and highlight", "الإخفاء والإبراز"), ("Crop, rotate and size", "القص والتدوير والحجم"), ("Colours", "الألوان"),
+    ("Lamha is installed in Program Files, so Windows will ask for permission to replace it.", "لمحة مثبّت في Program Files، فسيطلب ويندوز إذنك لاستبداله."), ("Windows did not give permission to update", "لم يعطِ ويندوز إذن التحديث"),
+    ("File names start with", "أسماء الملفات تبدأ بـ"),
     ("Updates", "التحديثات"), ("Check for a new version when Lamha starts", "التحقق من وجود نسخة جديدة عند تشغيل لمحة"), ("Check now", "تحقق الآن"), ("Checking…", "جاري التحقق…"),
     ("You have the latest version ({})", "عندك أحدث نسخة ({})"), ("Version {} is available", "النسخة {} متوفرة"), ("Could not check:", "تعذّر التحقق:"), ("This is version {}", "هذه النسخة {}"),
     ("Update Lamha", "تحديث لمحة"), ("You have version {}.", "عندك النسخة {}."), ("Lamha downloads the new version from GitHub, replaces itself and starts again. Your settings stay as they are.", "يحمّل لمحة النسخة الجديدة من GitHub، ويستبدل نفسه ويعيد التشغيل. إعداداتك تبقى كما هي."),

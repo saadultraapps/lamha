@@ -39,6 +39,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ```bash
 cd installer && makensis installer.nsi
+# ملف التثبيت يثبّت في Program Files لكل المستخدمين ويطلب صلاحية المسؤول / installs to Program Files for all users (asks for admin)
 ```
 
 ويمكن تشغيله على لينكس للتجربة بـ `cargo run --release` (بدون التصوير ومفاتيح الاختصار).

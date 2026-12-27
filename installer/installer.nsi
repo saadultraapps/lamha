@@ -5,6 +5,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "x64.nsh"
 
 !define APPNAME "Lamha"
 !define APPVER "2.9.0"
@@ -14,9 +15,10 @@ SetCompressorDictSize 64
 
 Name "Lamha - لمحة"
 OutFile "..\out\Lamha-Setup-${APPVER}.exe"
-InstallDir "$LOCALAPPDATA\Programs\Lamha"
-InstallDirRegKey HKCU "Software\Lamha" "InstallDir"
-RequestExecutionLevel user
+; for every user of the computer, in Program Files, unless the folder is changed on the folder page
+InstallDir "$PROGRAMFILES64\Lamha"
+InstallDirRegKey HKLM "Software\Lamha" "InstallDir"
+RequestExecutionLevel admin
 BrandingText "Lamha ${APPVER} - Saad Mahmoud"
 
 VIProductVersion "${APPVER}.0"
@@ -31,7 +33,9 @@ VIAddVersionKey /LANG=1033 "Comments" "Developer: Saad Mahmoud, simplemason.sm@g
 !define MUI_ICON "..\assets\icon.ico"
 !define MUI_UNICON "..\assets\icon.ico"
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_RUN "$INSTDIR\Lamha.exe"
+; the installer runs as administrator: start Lamha through Explorer so it runs as the normal user
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION StartLamha
 !define MUI_LANGDLL_ALLLANGUAGES
 
 !insertmacro MUI_PAGE_WELCOME
@@ -45,10 +49,20 @@ VIAddVersionKey /LANG=1033 "Comments" "Developer: Saad Mahmoud, simplemason.sm@g
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
 Function .onInit
+  SetRegView 64
+  ${If} ${RunningX64}
+  ${Else}
+    MessageBox MB_ICONSTOP "Lamha needs 64-bit Windows."
+    Abort
+  ${EndIf}
   !insertmacro MUI_LANGDLL_DISPLAY
 FunctionEnd
 Function un.onInit
+  SetRegView 64
   !insertmacro MUI_UNGETLANGUAGE
+FunctionEnd
+Function StartLamha
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\Lamha.exe"'
 FunctionEnd
 
 Section "Lamha" SecMain
@@ -64,32 +78,55 @@ Section "Lamha" SecMain
   DeleteRegKey HKCU "${OLDKEY}"
   DeleteRegKey HKCU "Software\Lakta"
   RMDir /r "$LOCALAPPDATA\Programs\Lakta"
+  ; versions up to 2.9.0 were installed for this user only, in AppData: take that copy away (settings stay in AppData\Roaming\Lamha)
+  ReadRegStr $1 HKCU "Software\Lamha" "InstallDir"
+  ${If} $1 != ""
+  ${AndIf} $1 != "$INSTDIR"
+    Delete "$1\Lamha.exe"
+    Delete "$1\Lamha.old.exe"
+    Delete "$1\Lamha.new.exe"
+    Delete "$1\Uninstall Lamha.exe"
+    RMDir "$1"
+  ${EndIf}
+  RMDir /r "$LOCALAPPDATA\Programs\Lamha"
+  DeleteRegKey HKCU "${UNKEY}"
+  DeleteRegKey HKCU "Software\Lamha"
+  Delete "$SMPROGRAMS\Lamha - لمحة.lnk"
+  Delete "$DESKTOP\Lamha - لمحة.lnk"
+  ; start with Windows from the new place (the app writes this itself too)
+  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Lamha"
+  ${If} $1 != ""
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Lamha" '"$INSTDIR\Lamha.exe" --hidden'
+  ${EndIf}
+  SetShellVarContext all
+  Delete "$INSTDIR\Lamha.old.exe"
   SetOutPath "$INSTDIR"
   File "${SRC}\Lamha.exe"
   WriteUninstaller "$INSTDIR\Uninstall Lamha.exe"
   CreateShortcut "$SMPROGRAMS\Lamha - لمحة.lnk" "$INSTDIR\Lamha.exe" "" "$INSTDIR\Lamha.exe" 0
   CreateShortcut "$DESKTOP\Lamha - لمحة.lnk" "$INSTDIR\Lamha.exe" "" "$INSTDIR\Lamha.exe" 0
-  WriteRegStr HKCU "Software\Lamha" "InstallDir" "$INSTDIR"
-  WriteRegStr HKCU "${UNKEY}" "DisplayName" "Lamha - لمحة"
-  WriteRegStr HKCU "${UNKEY}" "DisplayVersion" "${APPVER}"
-  WriteRegStr HKCU "${UNKEY}" "Publisher" "Saad Mahmoud"
-  WriteRegStr HKCU "${UNKEY}" "Contact" "simplemason.sm@gmail.com"
-  WriteRegStr HKCU "${UNKEY}" "DisplayIcon" "$INSTDIR\Lamha.exe"
-  WriteRegStr HKCU "${UNKEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall Lamha.exe"'
-  WriteRegDWORD HKCU "${UNKEY}" "NoModify" 1
-  WriteRegDWORD HKCU "${UNKEY}" "NoRepair" 1
+  WriteRegStr HKLM "Software\Lamha" "InstallDir" "$INSTDIR"
+  WriteRegStr HKLM "${UNKEY}" "DisplayName" "Lamha - لمحة"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "${APPVER}"
+  WriteRegStr HKLM "${UNKEY}" "Publisher" "Saad Mahmoud"
+  WriteRegStr HKLM "${UNKEY}" "Contact" "simplemason.sm@gmail.com"
+  WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\Lamha.exe"
+  WriteRegStr HKLM "${UNKEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall Lamha.exe"'
+  WriteRegDWORD HKLM "${UNKEY}" "NoModify" 1
+  WriteRegDWORD HKLM "${UNKEY}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
-  WriteRegDWORD HKCU "${UNKEY}" "EstimatedSize" $0
+  WriteRegDWORD HKLM "${UNKEY}" "EstimatedSize" $0
 SectionEnd
 
 Section "Uninstall"
   nsExec::Exec 'taskkill /F /IM Lamha.exe'
   Sleep 600
+  SetShellVarContext all
   Delete "$SMPROGRAMS\Lamha - لمحة.lnk"
   Delete "$DESKTOP\Lamha - لمحة.lnk"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Lamha"
-  DeleteRegKey HKCU "${UNKEY}"
-  DeleteRegKey HKCU "Software\Lamha"
+  DeleteRegKey HKLM "${UNKEY}"
+  DeleteRegKey HKLM "Software\Lamha"
   RMDir /r "$INSTDIR"
 SectionEnd

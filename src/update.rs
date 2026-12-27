@@ -86,7 +86,8 @@ pub fn install(sh: &Arc<Shared>, r: Release) {
             if r.exe_size > 0 && data.len() as u64 != r.exe_size { return Err(crate::i18n::raw("The download was incomplete").into()); }
             if data.len() < 1_000_000 || &data[..2] != b"MZ" { return Err(crate::i18n::raw("The downloaded file is not a Windows program").into()); }
             if let Some(want) = &r.sha256 { if &sha256_hex(&data) != want { return Err(crate::i18n::raw("The downloaded file does not match the release").into()); } }
-            let new = dir.join("Lamha.new.exe");
+            // Program Files cannot be written without permission: keep the download in the temp folder and let an elevated copy swap it in
+            let new = if needs_admin() { std::env::temp_dir().join("Lamha.new.exe") } else { dir.join("Lamha.new.exe") };
             std::fs::write(&new, &data).map_err(|e| format!("{}: {}", crate::i18n::raw("Could not write the new version"), e))?;
             set(&sh, UpState::Restarting);
             crate::platform::swap_and_restart(&exe, &new, &r.version)?;
@@ -98,8 +99,16 @@ pub fn install(sh: &Arc<Shared>, r: Release) {
     });
 }
 
+/// The program's folder cannot be written by this user (an install in Program Files)
+pub fn needs_admin() -> bool {
+    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) else { return false };
+    let probe = dir.join(".lamha-write-test");
+    match std::fs::write(&probe, b"x") { Ok(_) => { let _ = std::fs::remove_file(&probe); false } Err(_) => true }
+}
+
 /// Remove what an earlier update left next to the program
 pub fn cleanup() {
+    let _ = std::fs::remove_file(std::env::temp_dir().join("Lamha.new.exe"));
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
         for n in ["Lamha.old.exe", "Lamha.new.exe"] { let p: PathBuf = dir.join(n); if p.exists() { let _ = std::fs::remove_file(p); } }
     }

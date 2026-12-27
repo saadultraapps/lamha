@@ -55,6 +55,10 @@ pub struct Settings {
     pub rb_double: String,
     /// look on GitHub for a newer version when the app starts
     pub check_updates: bool,
+    /// start of the name of each saved capture
+    pub name_prefix: String,
+    /// the defaults of 2.9.0 (folder Lamha_shots, names SSLamha) were applied
+    pub shots_v3: bool,
     /// a version the person chose to skip
     pub skip_version: String,
 }
@@ -65,7 +69,7 @@ impl Default for Settings {
             hk_scroll: "Ctrl+Shift+4".into(), hk_repeat: "Ctrl+Shift+5".into(), hk_paste: "Ctrl+Shift+6".into(), use_print_screen: true,
             after_capture: AfterCapture::Edit, save_dir: default_save_dir().to_string_lossy().into(), format: "png".into(),
             jpg_quality: 92, close_to_tray: true, start_with_windows: false, scroll_delay_ms: 600, scroll_notches: 4, scroll_max_frames: 80, scroll_manual: false,
-            lang: default_lang(), theme: "system".into(), prtsc: "region".into(), ask_after_save: true, auto_save: false, tb_layout: 0, tb_icon: 22, tb_hidden: Vec::new(), tb_top: ["Crop", "Perspective", "Rotate", "Canvas", "Eyedrop", "RemoveColors"].iter().map(|s| s.to_string()).collect(), cap_bar: true, after_edit: true, after_save: false, after_copy: false, after_v2: false, rb_click: 0, rb_double: "Select".into(), check_updates: true, skip_version: String::new(),
+            lang: default_lang(), theme: "system".into(), prtsc: "region".into(), ask_after_save: true, auto_save: false, tb_layout: 0, tb_icon: 22, tb_hidden: Vec::new(), tb_top: ["Crop", "Perspective", "Rotate", "Canvas", "Eyedrop", "RemoveColors"].iter().map(|s| s.to_string()).collect(), cap_bar: true, after_edit: true, after_save: false, after_copy: false, after_v2: false, rb_click: 0, rb_double: "Select".into(), check_updates: true, name_prefix: "SSLamha".into(), shots_v3: false, skip_version: String::new(),
         }
     }
 }
@@ -81,9 +85,19 @@ pub fn config_dir() -> PathBuf {
     }
     dir
 }
-pub fn default_save_dir() -> PathBuf {
+/// Lamha_shots in the Windows Pictures folder, wherever it is (moved, or in OneDrive)
+pub fn default_save_dir() -> PathBuf { pictures_dir().join("Lamha_shots") }
+pub fn pictures_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(p) = crate::win::known_pictures() { return p; }
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("Pictures").join("Lamha")
+    PathBuf::from(home).join("Pictures")
+}
+/// Start of a capture's file name, then the date and time
+pub fn capture_name(prefix: &str) -> String {
+    let p = prefix.trim().trim_end_matches('_');
+    let p: String = p.chars().filter(|c| !r#"\/:*?"<>|"#.contains(*c)).collect();
+    format!("{}_{}", if p.is_empty() { "SSLamha" } else { &p }, crate::platform::stamp())
 }
 impl Settings {
     pub fn load() -> Settings {
@@ -94,6 +108,16 @@ impl Settings {
             s.after_save = matches!(s.after_capture, AfterCapture::Save | AfterCapture::SaveAndCopy);
             s.after_copy = matches!(s.after_capture, AfterCapture::Copy | AfterCapture::SaveAndCopy);
             s.after_v2 = true;
+        }
+        if !s.shots_v3 {
+            // the folder and names change only for people who still had the old ones
+            let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
+            let (pics, pics2) = (PathBuf::from(home).join("Pictures"), pictures_dir());
+            let cur = PathBuf::from(&s.save_dir);
+            let old = [pics.join("Lamha"), pics.join("Lakta"), pics2.join("Lamha"), pics2.join("Lakta")];
+            if s.save_dir.trim().is_empty() || old.contains(&cur) { s.save_dir = default_save_dir().to_string_lossy().into(); }
+            if s.name_prefix.trim().is_empty() || s.name_prefix == "Screenshot" { s.name_prefix = "SSLamha".into(); }
+            s.shots_v3 = true;
         }
         s
     }

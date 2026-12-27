@@ -15,7 +15,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::SystemInformation::GetSystemTime;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 use windows_sys::Win32::System::Time::SystemTimeToFileTime;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -249,6 +250,24 @@ pub fn http_get(url: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>
 
 /// Put the new program in place of this one and start it. Windows lets a running program be renamed, not overwritten.
 pub fn swap_and_restart(exe: &std::path::Path, new: &std::path::Path, version: &str) -> Result<(), String> {
+    if crate::update::needs_admin() {
+        // ask Windows for permission and let the new copy, run as administrator, put itself in place
+        unsafe {
+            let args = wz(&format!("--install-update \"{}\" {}", exe.display(), version));
+            let (verb, file) = (wz("runas"), wz(&new.to_string_lossy()));
+            let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOCLOSEPROCESS;
+            info.lpVerb = verb.as_ptr(); info.lpFile = file.as_ptr(); info.lpParameters = args.as_ptr(); info.nShow = SW_HIDE as i32;
+            if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() { let _ = std::fs::remove_file(new); return Err(crate::i18n::raw("Windows did not give permission to update").into()); }
+            WaitForSingleObject(info.hProcess, 60_000);
+            let mut code: u32 = 1; GetExitCodeProcess(info.hProcess, &mut code); CloseHandle(info.hProcess);
+            let _ = std::fs::remove_file(new);
+            if code != 0 { return Err(format!("{} ({})", crate::i18n::raw("Could not write the new version"), code)); }
+        }
+        std::process::Command::new(exe).arg("--updated").spawn().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let dir = exe.parent().ok_or("no folder")?;
     let old = dir.join("Lamha.old.exe");
     let _ = std::fs::remove_file(&old);
@@ -270,8 +289,44 @@ pub fn swap_and_restart(exe: &std::path::Path, new: &std::path::Path, version: &
     std::process::Command::new(exe).arg("--updated").spawn().map_err(|e| e.to_string())?;
     Ok(())
 }
+/// The Pictures folder as Windows knows it
+pub fn known_pictures() -> Option<std::path::PathBuf> {
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        let ok = SHGetKnownFolderPath(&FOLDERID_Pictures, 0, std::ptr::null_mut(), &mut p) == 0 && !p.is_null();
+        let r = if ok { let mut n = 0; while *p.add(n) != 0 { n += 1; } Some(std::path::PathBuf::from(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))) } else { None };
+        if !p.is_null() { windows_sys::Win32::System::Com::CoTaskMemFree(p as *const c_void); }
+        r
+    }
+}
 /// A web page in the default browser
 pub fn open_url(u: &str) { unsafe { let (op, w) = (wz("open"), wz(u)); ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL); } }
+/// Run as administrator by an update of a copy in Program Files: put this program in place of `target`.
+/// Returns the exit code: 0 when done.
+pub fn install_update(target: &str, version: &str) -> i32 {
+    let target = std::path::PathBuf::from(target);
+    // only ever replaces an existing Lamha.exe
+    if !target.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("Lamha.exe")).unwrap_or(false) || !target.is_file() { return 2; }
+    let Ok(me) = std::env::current_exe() else { return 3 };
+    let Some(dir) = target.parent() else { return 2 };
+    let old = dir.join("Lamha.old.exe");
+    let _ = std::fs::remove_file(&old);
+    if std::fs::rename(&target, &old).is_err() { return 4; }
+    if std::fs::copy(&me, &target).is_err() { let _ = std::fs::rename(&old, &target); return 5; }
+    unsafe {
+        // the running old copy holds Lamha.old.exe: remove it when Windows restarts
+        let o = wz(&old.to_string_lossy());
+        if std::fs::remove_file(&old).is_err() { MoveFileExW(o.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT); }
+        let mut key: HKEY = std::ptr::null_mut();
+        let path = wz("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Lamha");
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &mut key) == 0 {
+            let (n, v) = (wz("DisplayVersion"), wz(version));
+            RegSetValueExW(key, n.as_ptr(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32);
+            RegCloseKey(key);
+        }
+    }
+    0
+}
 /// After an update the new copy waits for the old one to close before it takes over
 pub fn wait_for_previous() {
     unsafe {
@@ -499,8 +554,8 @@ fn do_capture(kind: CaptureKind, delay: u32) {
 }
 
 fn deliver(sh: &Arc<Shared>, img: RgbaImage, action: Action, was_visible: bool) {
-    let name = format!("Screenshot_{}", crate::platform::stamp());
     let s = sh.settings.lock().unwrap().clone();
+    let name = crate::config::capture_name(&s.name_prefix);
     let mut msgs = Vec::new();
     // what to do: one button, or the choices ticked in the settings
     let (edit, save, copy) = match action {

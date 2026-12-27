@@ -21,6 +21,8 @@ fn main() {
     #[cfg(windows)]
     win::init_dpi();
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    if args.len() > 3 && args[1] == "--install-update" { std::process::exit(win::install_update(&args[2], &args[3])); }
     if args.len() > 2 && args[1] == "--selftest" {
         let r = selftest::run(std::path::Path::new(&args[2]), args.get(3).map(std::path::Path::new));
         println!("{:?}", r);

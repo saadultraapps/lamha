@@ -101,7 +101,7 @@ mod other {
         // capture only exists on Windows; for testing on Linux load an image named by LAKTA_TEST_CAPTURE
         if let Ok(p) = std::env::var("LAKTA_TEST_CAPTURE") {
             if let Ok(img) = image::open(&p) {
-                let img = img.to_rgba8(); let name = format!("Screenshot_{}", stamp());
+                let img = img.to_rgba8(); let name = crate::config::capture_name(&shared.settings.lock().unwrap().name_prefix);
                 let auto = shared.settings.lock().unwrap().auto_save;
                 let path = if auto { save_capture(shared, &img, &name).ok() } else { None };
                 if let Some(p) = &path { shared.toast(format!("{}: {}", crate::i18n::raw("Saved"), p.display())); }

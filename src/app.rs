@@ -1453,6 +1453,7 @@ impl LamhaApp {
                     }
                     ui.add_space(4.0);
                     ui::para(ui, "Lamha downloads the new version from GitHub, replaces itself and starts again. Your settings stay as they are.", p.text2);
+                    if crate::update::needs_admin() { ui::para(ui, "Lamha is installed in Program Files, so Windows will ask for permission to replace it.", p.text2); }
                     if r.exe_size > 0 { ui.label(egui::RichText::new(format!("{:.1} MB", r.exe_size as f64 / 1_048_576.0)).color(p.text2)); }
                     if unsaved { ui.label(egui::RichText::new(tr("Save or close your open images first.")).color(p.danger)); }
                     ui.add_space(6.0);
@@ -2722,6 +2723,11 @@ impl LamhaApp {
                 ui::row(ui, |ui| {
                     if ui.button(tr("Browse")).clicked() { if let Some(pp) = rfd::FileDialog::new().pick_folder() { self.s_edit.save_dir = pp.to_string_lossy().to_string(); } }
                     ui.add(egui::TextEdit::singleline(&mut self.s_edit.save_dir).desired_width(330.0));
+                });
+                ui::row(ui, |ui| {
+                    ui.label(tr("File names start with"));
+                    ui.add(egui::TextEdit::singleline(&mut self.s_edit.name_prefix).desired_width(140.0).hint_text("SSLamha"));
+                    ui.label(egui::RichText::new(crate::config::capture_name(&self.s_edit.name_prefix)).color(p.text2));
                 });
                 ui::row(ui, |ui| { ui.label(tr("Format")); for f in ["png", "jpg", "pdf", "bmp", "webp"] { if ui.add(egui::Button::new(f.to_uppercase()).selected(self.s_edit.format == f)).clicked() { self.s_edit.format = f.to_string(); } } });
                 ui::slider(ui, tr("JPG quality"), &mut self.s_edit.jpg_quality, 40..=100);
