@@ -7,7 +7,7 @@ SetCompressorDictSize 64
 !include "FileFunc.nsh"
 
 !define APPNAME "Lamha"
-!define APPVER "2.8.1"
+!define APPVER "2.9.0"
 !define SRC "..\dist"
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lamha"
 !define OLDKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lakta"

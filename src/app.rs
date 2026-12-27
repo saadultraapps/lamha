@@ -66,7 +66,7 @@ enum Drag {
 struct ColorRm { region: Option<Rect>, colors: Vec<Rgba>, tol: f32, soft: f32, key: u64, preview: Option<Pixmap>, active: bool }
 
 #[derive(PartialEq)]
-enum Dialog { None, Resize, Canvas, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
+enum Dialog { None, Update, Resize, Canvas, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
 
 pub struct LamhaApp {
     shared: Arc<Shared>,
@@ -115,6 +115,7 @@ pub struct LamhaApp {
     geom_saved: (crate::config::WinGeom, Instant),
     rclick: Option<(Instant, Pos2)>,
     rmenu: Option<Pos2>,
+    last_title: String,
     set_tab: u8,
 }
 
@@ -151,7 +152,7 @@ impl LamhaApp {
             cp_text: String::new(), cp_below: true, cp_size: 4.0, cp_color: Rgba([30, 30, 34, 255]), cp_bg: Rgba::WHITE, cp_align: 1,
             m_sel: Vec::new(), m_dir: ops::MergeDir::Horizontal, m_cols: 2, m_gap: 20, m_pad: 0, m_bg: Some(Rgba::WHITE), m_equal: true,
             s_edit: s.clone(), s_msg: String::new(), rec_hk: None, sa_format: s.format.clone(), sa_dir: s.save_dir.clone(), sa_one_pdf: false,
-            started_hidden: hidden, first_frame: true, geom: crate::config::WinGeom::load(), geom_saved: (crate::config::WinGeom::load(), Instant::now()), rclick: None, rmenu: None, set_tab: 0,
+            started_hidden: hidden, first_frame: true, geom: crate::config::WinGeom::load(), geom_saved: (crate::config::WinGeom::load(), Instant::now()), rclick: None, rmenu: None, last_title: String::new(), set_tab: 0,
         };
         app.make_icons(&cc.egui_ctx);
         app
@@ -527,6 +528,7 @@ impl eframe::App for LamhaApp {
             if self.started_hidden { platform::hide_editor(&self.shared); }
         }
         if self.shared.open_settings.swap(false, std::sync::atomic::Ordering::SeqCst) { self.open_settings(); }
+        if self.shared.update_prompt.swap(false, std::sync::atomic::Ordering::SeqCst) && self.dialog == Dialog::None { self.dialog = Dialog::Update; }
         self.track_window(ctx);
         self.drain_incoming();
         // dropped files
@@ -592,7 +594,8 @@ impl eframe::App for LamhaApp {
             } else { self.toast = None; }
         }
         let title = match self.docs.get(self.active) { Some(d) => format!("{}{} - {}", d.doc.name, if d.doc.dirty { " *" } else { "" }, i18n::raw("Lamha")), None => i18n::raw("Lamha").to_string() };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        // only when it changes: every window command asks for another frame, so sending it each frame kept the app drawing nonstop
+        if title != self.last_title { self.last_title = title.clone(); ctx.send_viewport_cmd(egui::ViewportCommand::Title(title)); }
     }
 }
 
@@ -1430,6 +1433,60 @@ impl LamhaApp {
             if ui::button(ui, tr("Cancel")).clicked() { self.set_tool(Tool::Select); }
         });
         ui::para(ui, "Removed areas become transparent. JPG and PDF show them as white.", p.text2);
+    }
+
+    // ------------------------------------------------------------------ new version from GitHub
+    fn update_dialog(&mut self, ctx: &egui::Context, close: &mut bool) {
+        use crate::update::UpState;
+        let p = self.pal();
+        let st = crate::update::state(&self.shared);
+        let unsaved = self.docs.iter().any(|d| d.doc.dirty);
+        egui::Window::new(egui::RichText::new(tr("Update Lamha")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).min_width(420.0).show(ctx, |ui| ui::column(ui, |ui| {
+            ui.set_width(420.0);
+            match &st {
+                UpState::Available(r) => {
+                    ui.label(egui::RichText::new(i18n::trf("Version {} is available", &[&r.version])).font(ui::bold(16.0)).color(p.accent));
+                    ui.label(egui::RichText::new(i18n::trf("You have version {}.", &[&env!("CARGO_PKG_VERSION")])).color(p.text2));
+                    if !r.notes.trim().is_empty() {
+                        ui.add_space(4.0);
+                        egui::Frame::new().fill(p.panel2).corner_radius(6).inner_margin(8).show(ui, |ui| { ui.set_width(400.0); egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| { ui.label(i18n::vis(r.notes.trim())); }); });
+                    }
+                    ui.add_space(4.0);
+                    ui::para(ui, "Lamha downloads the new version from GitHub, replaces itself and starts again. Your settings stay as they are.", p.text2);
+                    if r.exe_size > 0 { ui.label(egui::RichText::new(format!("{:.1} MB", r.exe_size as f64 / 1_048_576.0)).color(p.text2)); }
+                    if unsaved { ui.label(egui::RichText::new(tr("Save or close your open images first.")).color(p.danger)); }
+                    ui.add_space(6.0);
+                    ui::row(ui, |ui| {
+                        if ui.add_enabled(!unsaved, egui::Button::new(egui::RichText::new(tr("Update now")).color(Color32::WHITE)).fill(p.accent).min_size(vec2(110.0, 30.0))).clicked() { crate::update::install(&self.shared, r.clone()); }
+                        if ui::button(ui, tr("Later")).clicked() { *close = true; }
+                        if ui::button(ui, tr("Skip this version")).clicked() { let mut s = self.shared.settings.lock().unwrap(); s.skip_version = r.version.clone(); s.save(); *close = true; }
+                    });
+                    if ui.link(tr("See it on GitHub")).clicked() { platform::open_url(&r.page); }
+                }
+                UpState::Downloading { done, total } => {
+                    ui.label(tr("Downloading the new version…"));
+                    let f = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(f).desired_width(400.0).text(format!("{:.1} / {:.1} MB", *done as f64 / 1_048_576.0, *total as f64 / 1_048_576.0)));
+                }
+                UpState::Restarting => { ui.label(tr("Starting the new version…")); }
+                UpState::Checking { .. } => { ui.label(tr("Checking…")); }
+                UpState::UpToDate => {
+                    ui.label(i18n::trf("You have the latest version ({})", &[&env!("CARGO_PKG_VERSION")]));
+                    if ui::button(ui, tr("Close")).clicked() { *close = true; }
+                }
+                UpState::Failed(e) => {
+                    ui.label(egui::RichText::new(tr("The update did not work.")).color(p.danger));
+                    ui.label(egui::RichText::new(e.as_str()).color(p.text2));
+                    ui::row(ui, |ui| {
+                        if ui::button(ui, tr("Try again")).clicked() { crate::update::check(&self.shared, true); }
+                        if ui.link(tr("Download it from GitHub")).clicked() { platform::open_url(crate::update::PAGE); }
+                        if ui::button(ui, tr("Close")).clicked() { *close = true; }
+                    });
+                }
+                UpState::Idle => { *close = true; }
+            }
+        }));
+        if matches!(st, UpState::Checking { .. } | UpState::Downloading { .. }) { ctx.request_repaint_after(Duration::from_millis(200)); }
     }
 
     // ------------------------------------------------------------------ window size, right mouse button
@@ -2533,6 +2590,7 @@ impl LamhaApp {
                 if ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter)) { close = true; }
             }
             Dialog::Settings => { self.settings_dialog(ctx, &mut close); }
+            Dialog::Update => { self.update_dialog(ctx, &mut close); }
             Dialog::CloseTab(i) => {
                 let i = *i;
                 win(tr("Close image")).show(ctx, |ui| ui::column(ui, |ui| {
@@ -2564,6 +2622,7 @@ impl LamhaApp {
     }
     fn settings_dialog(&mut self, ctx: &egui::Context, close: &mut bool) {
         let p = self.pal();
+        let mut want_update = false;
         let status = self.shared.hk_status.lock().unwrap().clone();
         let saved = self.shared.settings.lock().unwrap().clone();
         let win = egui::Window::new(egui::RichText::new(tr("Settings")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).min_width(520.0).max_height(ctx.content_rect().height() - 80.0);
@@ -2583,6 +2642,23 @@ impl LamhaApp {
                 ui::check(ui, &mut self.s_edit.close_to_tray, tr("Keep running next to the clock when the window is closed"));
                 ui::check(ui, &mut self.s_edit.start_with_windows, tr("Start with Windows"));
                 ui::para(ui, "When it starts with Windows, Lamha waits next to the clock without opening its window. It opens at the size and place it had when you last closed it.", p.text2);
+
+                ui::section(ui, tr("Updates"), &p);
+                ui::check(ui, &mut self.s_edit.check_updates, tr("Check for a new version when Lamha starts"));
+                ui::row(ui, |ui| {
+                    let st = crate::update::state(&self.shared);
+                    let busy = matches!(st, crate::update::UpState::Checking { .. } | crate::update::UpState::Downloading { .. });
+                    if ui.add_enabled(!busy, egui::Button::new(tr("Check now"))).clicked() { crate::update::check(&self.shared, true); }
+                    let t = match st {
+                        crate::update::UpState::Checking { .. } => tr("Checking…").to_string(),
+                        crate::update::UpState::UpToDate => i18n::trf("You have the latest version ({})", &[&env!("CARGO_PKG_VERSION")]),
+                        crate::update::UpState::Available(r) => i18n::trf("Version {} is available", &[&r.version]),
+                        crate::update::UpState::Failed(e) => format!("{} {}", tr("Could not check:"), e),
+                        _ => i18n::trf("This is version {}", &[&env!("CARGO_PKG_VERSION")]),
+                    };
+                    ui.label(egui::RichText::new(t).color(p.text2));
+                });
+                if matches!(crate::update::state(&self.shared), crate::update::UpState::Available(_)) && ui::button(ui, tr("Update now")).clicked() { want_update = true; }
                 }
                 if tab == 2 {
                 ui::section(ui, tr("Shortcuts"), &p);
@@ -2717,6 +2793,7 @@ impl LamhaApp {
                 ui.label(egui::RichText::new(format!("Lamha {}", env!("CARGO_PKG_VERSION"))).size(12.0).color(p.text2));
             });
         });
+        if want_update { *close = true; self.shared.update_prompt.store(true, std::sync::atomic::Ordering::SeqCst); }
     }
 }
 fn self_icon(icons: &HashMap<String, TextureHandle>, k: &str, dark: bool, s: f32) -> egui::Image<'static> {

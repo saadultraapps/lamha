@@ -27,6 +27,8 @@ static AGENT: AtomicIsize = AtomicIsize::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static LAST_REGION: Mutex<Option<RECT>> = Mutex::new(None);
 static LAST_SAVED: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+/// the last balloon offered a new version
+static UPDATE_BALLOON: AtomicBool = AtomicBool::new(false);
 static SCROLL_STOP: AtomicBool = AtomicBool::new(false);
 
 const AGENT_CLASS: &str = "LamhaAgentWindow";
@@ -180,6 +182,7 @@ unsafe fn add_tray(h: HWND) {
     Shell_NotifyIconW(NIM_ADD, &nid);
 }
 unsafe fn balloon(h: HWND, text: &str) {
+    UPDATE_BALLOON.store(false, Ordering::SeqCst);
     let mut nid = tray_data(h);
     nid.uFlags = NIF_INFO;
     let t: Vec<u16> = text.encode_utf16().take(250).collect();
@@ -188,6 +191,93 @@ unsafe fn balloon(h: HWND, text: &str) {
     nid.szInfoTitle[..title.len()].copy_from_slice(&title);
     nid.dwInfoFlags = NIIF_INFO;
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+/// Tell the person, next to the clock, that a new version can be installed
+pub fn update_balloon(version: &str) {
+    unsafe {
+        let h = editor(SHARED.get().unwrap());
+        if !h.is_null() && IsWindowVisible(h) != 0 { return; }
+        balloon(agent(), &crate::i18n::raw("Lamha {} is available. Click here to update.").replacen("{}", version, 1));
+        UPDATE_BALLOON.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A file over HTTPS, with Windows' own WinHTTP (no extra library); follows GitHub's redirect to its download server
+pub fn http_get(url: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Networking::WinHttp::*;
+    let rest = url.strip_prefix("https://").ok_or("https only")?;
+    let (host, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
+    unsafe {
+        let agent_name = wz(&format!("Lamha/{}", env!("CARGO_PKG_VERSION")));
+        let ses = WinHttpOpen(agent_name.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
+        if ses.is_null() { return Err(format!("{} ({})", crate::i18n::raw("No internet connection"), GetLastError())); }
+        WinHttpSetTimeouts(ses, 15000, 15000, 20000, 30000);
+        let close = |h: *mut c_void| { if !h.is_null() { WinHttpCloseHandle(h); } };
+        let wh = wz(host);
+        let con = WinHttpConnect(ses, wh.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if con.is_null() { let e = GetLastError(); close(ses); return Err(format!("{} ({})", crate::i18n::raw("Could not reach GitHub"), e)); }
+        let (verb, wp) = (wz("GET"), wz(path));
+        let req = WinHttpOpenRequest(con, verb.as_ptr(), wp.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
+        let fail = |e: String| -> Result<Vec<u8>, String> { close(req); close(con); close(ses); Err(e) };
+        if req.is_null() { return fail(format!("{} ({})", crate::i18n::raw("Could not reach GitHub"), GetLastError())); }
+        let hdr = wz("Accept: application/vnd.github+json, application/octet-stream\r\n");
+        WinHttpAddRequestHeaders(req, hdr.as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD);
+        if WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(req, std::ptr::null_mut()) == 0 {
+            return fail(format!("{} ({})", crate::i18n::raw("Could not reach GitHub"), GetLastError()));
+        }
+        let num = |what: u32| -> u64 { let mut v: u32 = 0; let mut len = 4u32; if WinHttpQueryHeaders(req, what | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut v as *mut u32 as *mut c_void, &mut len, std::ptr::null_mut()) != 0 { v as u64 } else { 0 } };
+        let status = num(WINHTTP_QUERY_STATUS_CODE);
+        if status != 200 { return fail(format!("GitHub: HTTP {}", status)); }
+        let total = num(WINHTTP_QUERY_CONTENT_LENGTH);
+        let mut out: Vec<u8> = Vec::with_capacity(total as usize);
+        loop {
+            let mut avail = 0u32;
+            if WinHttpQueryDataAvailable(req, &mut avail) == 0 { return fail(format!("{} ({})", crate::i18n::raw("The download stopped"), GetLastError())); }
+            if avail == 0 { break; }
+            let start = out.len(); out.resize(start + avail as usize, 0);
+            let mut got = 0u32;
+            if WinHttpReadData(req, out[start..].as_mut_ptr() as *mut c_void, avail, &mut got) == 0 { return fail(format!("{} ({})", crate::i18n::raw("The download stopped"), GetLastError())); }
+            out.truncate(start + got as usize);
+            progress(out.len() as u64, total);
+            if out.len() > 200_000_000 { return fail("too large".into()); }
+        }
+        close(req); close(con); close(ses);
+        Ok(out)
+    }
+}
+
+/// Put the new program in place of this one and start it. Windows lets a running program be renamed, not overwritten.
+pub fn swap_and_restart(exe: &std::path::Path, new: &std::path::Path, version: &str) -> Result<(), String> {
+    let dir = exe.parent().ok_or("no folder")?;
+    let old = dir.join("Lamha.old.exe");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(exe, &old).map_err(|e| { let _ = std::fs::remove_file(new); format!("{}: {}", crate::i18n::raw("This folder cannot be changed, so download the new version from GitHub"), e) })?;
+    if let Err(e) = std::fs::rename(new, exe) {
+        let _ = std::fs::rename(&old, exe);
+        return Err(format!("{}: {}", crate::i18n::raw("Could not write the new version"), e));
+    }
+    unsafe {
+        // the installed copy: keep the version in Windows' list of programs up to date
+        let mut key: HKEY = std::ptr::null_mut();
+        let path = wz("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Lamha");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) == 0 {
+            let (n, v) = (wz("DisplayVersion"), wz(version));
+            RegSetValueExW(key, n.as_ptr(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32);
+            RegCloseKey(key);
+        }
+    }
+    std::process::Command::new(exe).arg("--updated").spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+/// A web page in the default browser
+pub fn open_url(u: &str) { unsafe { let (op, w) = (wz("open"), wz(u)); ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL); } }
+/// After an update the new copy waits for the old one to close before it takes over
+pub fn wait_for_previous() {
+    unsafe {
+        let cls = wz(AGENT_CLASS);
+        for _ in 0..75 { if FindWindowW(cls.as_ptr(), std::ptr::null()).is_null() { return; } std::thread::sleep(std::time::Duration::from_millis(200)); }
+    }
 }
 
 fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
@@ -269,7 +359,10 @@ unsafe extern "system" fn agent_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ev = (lp & 0xFFFF) as u32;
             let sh = SHARED.get().unwrap();
             if ev == WM_LBUTTONUP { show_editor(sh); }
-            if ev == NIN_BALLOONUSERCLICK { if let Some(p) = LAST_SAVED.lock().unwrap().clone() { reveal_file(&p); } }
+            if ev == NIN_BALLOONUSERCLICK {
+                if UPDATE_BALLOON.swap(false, Ordering::SeqCst) { sh.update_prompt.store(true, Ordering::SeqCst); show_editor(sh); }
+                else if let Some(p) = LAST_SAVED.lock().unwrap().clone() { reveal_file(&p); }
+            }
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU { tray_menu(h); }
             0
         }

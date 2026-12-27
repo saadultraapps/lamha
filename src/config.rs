@@ -53,6 +53,10 @@ pub struct Settings {
     pub rb_click: u8,
     /// tool chosen by a double right-click ("" for nothing)
     pub rb_double: String,
+    /// look on GitHub for a newer version when the app starts
+    pub check_updates: bool,
+    /// a version the person chose to skip
+    pub skip_version: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -61,7 +65,7 @@ impl Default for Settings {
             hk_scroll: "Ctrl+Shift+4".into(), hk_repeat: "Ctrl+Shift+5".into(), hk_paste: "Ctrl+Shift+6".into(), use_print_screen: true,
             after_capture: AfterCapture::Edit, save_dir: default_save_dir().to_string_lossy().into(), format: "png".into(),
             jpg_quality: 92, close_to_tray: true, start_with_windows: false, scroll_delay_ms: 600, scroll_notches: 4, scroll_max_frames: 80, scroll_manual: false,
-            lang: default_lang(), theme: "system".into(), prtsc: "region".into(), ask_after_save: true, auto_save: false, tb_layout: 0, tb_icon: 22, tb_hidden: Vec::new(), tb_top: ["Crop", "Perspective", "Rotate", "Canvas", "Eyedrop", "RemoveColors"].iter().map(|s| s.to_string()).collect(), cap_bar: true, after_edit: true, after_save: false, after_copy: false, after_v2: false, rb_click: 0, rb_double: "Select".into(),
+            lang: default_lang(), theme: "system".into(), prtsc: "region".into(), ask_after_save: true, auto_save: false, tb_layout: 0, tb_icon: 22, tb_hidden: Vec::new(), tb_top: ["Crop", "Perspective", "Rotate", "Canvas", "Eyedrop", "RemoveColors"].iter().map(|s| s.to_string()).collect(), cap_bar: true, after_edit: true, after_save: false, after_copy: false, after_v2: false, rb_click: 0, rb_double: "Select".into(), check_updates: true, skip_version: String::new(),
         }
     }
 }

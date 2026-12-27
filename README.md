@@ -22,6 +22,7 @@ A lightweight screen capture and image editor for Windows, written in Rust.</p>
 - **صورة فوق صورة:** دمج، وقص الصورة المضافة، وشد زواياها بحرية لتطابق مكاناً في الخلفية.
 - **مسح الألوان:** حتى 3 ألوان داخل منطقة تحددها، بدون ذكاء اصطناعي.
 - **الحفظ:** PNG وJPG وPDF وBMP وWebP، وحفظ الكل، وقائمة آخر 10 ملفات.
+- **التحديث:** يتحقق من وجود نسخة جديدة على GitHub عند التشغيل، ويحدّث نفسه بعد موافقتك بدون تحميل يدوي.
 - **التخصيص:** شريط أدوات بعمود أو عمودين أو في الأعلى، وحجم الأيقونات، وإخفاء الأدوات، وقائمة الزر الأيمن، والوضع الفاتح والداكن.
 
 ### البناء
@@ -63,6 +64,7 @@ Lamha is a native app for Windows 10 and 11, with an installer of about 2.5 MB. 
 - **Picture on top:** merge images, crop the added picture, and stretch its four corners to fit a spot in the background.
 - **Remove colours:** up to 3 colours inside an area you choose, with no AI.
 - **Save:** PNG, JPG, PDF, BMP and WebP, save all, and the last 10 files.
+- **Updates:** checks GitHub for a new version when it starts, and updates itself after you agree, with no manual download.
 - **Customise:** tool bar as one or two columns or along the top, icon size, hidden tools, right-click tools menu, light and dark themes.
 
 ### Build

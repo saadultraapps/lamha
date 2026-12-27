@@ -23,10 +23,14 @@ pub struct Shared {
     pub hk_status: Mutex<Vec<(String, bool)>>,
     /// the tray menu asked for the settings window
     pub open_settings: std::sync::atomic::AtomicBool,
+    /// checking for and installing a new version
+    pub update: Mutex<crate::update::UpState>,
+    /// a newer version was found and should be shown
+    pub update_prompt: std::sync::atomic::AtomicBool,
 }
 impl Shared {
     pub fn new(s: Settings) -> Arc<Shared> {
-        Arc::new(Shared { queue: Mutex::new(Vec::new()), ctx: OnceLock::new(), settings: Mutex::new(s), editor_hwnd: AtomicIsize::new(0), exit_req: Default::default(), toasts: Mutex::new(Vec::new()), quit: Default::default(), hk_status: Mutex::new(Vec::new()), open_settings: Default::default() })
+        Arc::new(Shared { queue: Mutex::new(Vec::new()), ctx: OnceLock::new(), settings: Mutex::new(s), editor_hwnd: AtomicIsize::new(0), exit_req: Default::default(), toasts: Mutex::new(Vec::new()), quit: Default::default(), hk_status: Mutex::new(Vec::new()), open_settings: Default::default(), update: Mutex::new(crate::update::UpState::Idle), update_prompt: Default::default() })
     }
     pub fn push(&self, inc: Incoming) {
         self.queue.lock().unwrap().push(inc);
@@ -87,7 +91,7 @@ fn civil(t: i64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 #[cfg(windows)]
-pub use crate::win::{hide_editor, local_offset_secs, open_file, request_capture, reveal_file, set_autostart, start, suspend_hotkeys, update_hotkeys};
+pub use crate::win::{open_url, http_get, swap_and_restart, update_balloon, hide_editor, local_offset_secs, open_file, request_capture, reveal_file, set_autostart, start, suspend_hotkeys, update_hotkeys};
 
 #[cfg(not(windows))]
 mod other {
@@ -109,6 +113,16 @@ mod other {
         shared.toast("Screen capture works on Windows only".into());
     }
     pub fn update_hotkeys() {}
+    /// Linux, for testing only: curl does the download
+    pub fn http_get(url: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<u8>, String> {
+        let out = std::process::Command::new("curl").args(["-sSfL", "-A", "Lamha", url]).output().map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
+        progress(out.stdout.len() as u64, out.stdout.len() as u64);
+        Ok(out.stdout)
+    }
+    pub fn swap_and_restart(_exe: &std::path::Path, _new: &std::path::Path, _v: &str) -> Result<(), String> { Err("Updating works on Windows only".into()) }
+    pub fn update_balloon(_v: &str) {}
+    pub fn open_url(u: &str) { let _ = std::process::Command::new("xdg-open").arg(u).spawn(); }
     pub fn hide_editor(_s: &Shared) {}
     pub fn show_editor(_s: &Shared) {}
     pub fn notify(_t: &str) {}

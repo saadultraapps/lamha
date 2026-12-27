@@ -11,6 +11,7 @@ mod render;
 mod selftest;
 mod text;
 mod ui;
+mod update;
 #[cfg(windows)]
 mod win;
 
@@ -29,6 +30,7 @@ fn main() {
     #[cfg(windows)]
     {
         // a second start hands its files to the running copy and exits
+        if args.iter().any(|a| a == "--updated") { win::wait_for_previous(); }
         if win::forward_to_running(&files) { return; }
     }
     let hidden = args.iter().any(|a| a == "--hidden");
@@ -41,6 +43,13 @@ fn main() {
         if let Ok(i) = image::open(f) { shared.push(platform::Incoming { img: i.to_rgba8(), name: f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), path: Some(f.clone()), autosaved: false }); }
     }
     platform::start(shared.clone());
+    update::cleanup();
+    if args.iter().any(|a| a == "--updated") { shared.toast(i18n::raw("Lamha was updated to version {}").replacen("{}", env!("CARGO_PKG_VERSION"), 1)); }
+    // a quiet look for a newer version, a little after starting
+    if shared.settings.lock().unwrap().check_updates {
+        let s3 = shared.clone();
+        std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(8)); update::check(&s3, false); });
+    }
     let icon = image::load_from_memory(include_bytes!("../assets/icon.png")).ok().map(|i| {
         let i = i.to_rgba8(); Arc::new(eframe::egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() })
     });
