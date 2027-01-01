@@ -40,6 +40,12 @@ impl Document {
         if self.base_pm.is_none() { self.base_pm = Some(Arc::new(render::image_to_pixmap(&self.base))); }
         self.base_pm.clone().unwrap()
     }
+    /// the drawable picture, if it was made already
+    pub fn base_pm_ready(&self) -> Option<Arc<Pixmap>> { self.base_pm.clone() }
+    /// keep a drawable picture made elsewhere, when it is still of this image
+    pub fn adopt_base_pm(&mut self, img: &Arc<RgbaImage>, pm: &Arc<Pixmap>) {
+        if self.base_pm.is_none() && Arc::ptr_eq(img, &self.base) { self.base_pm = Some(pm.clone()); }
+    }
     fn snap(&self) -> Snapshot { Snapshot { base: self.base.clone(), objs: self.objs.clone(), next_num: self.next_num } }
     /// Call before every change so it can be undone
     pub fn checkpoint(&mut self) {

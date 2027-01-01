@@ -99,7 +99,7 @@ pub fn format_number(n: u32, f: NumFmt) -> String {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TextStyle {
     pub size: f32, pub font: String, pub bold: bool,
     /// fill behind the text, its alpha is the fill's see-through level
@@ -138,7 +138,7 @@ impl TextStyle {
 /// Frames offered around a text
 pub const TEXT_FRAMES: &[ShapeKind] = &[ShapeKind::Rect, ShapeKind::RoundRect, ShapeKind::Ellipse, ShapeKind::Bubble, ShapeKind::RoundBubble, ShapeKind::Cloud, ShapeKind::Hexagon, ShapeKind::Parallelogram];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum Kind {
     Arrow { a: Pos2, b: Pos2, ctrl: Pos2, style: ArrowStyle },
     Shape { rect: Rect, shape: ShapeKind, fill: Option<Rgba> },
@@ -151,7 +151,7 @@ pub enum Kind {
     Image { img: Arc<RgbaImage>, rect: Rect, quad: Option<[Pos2; 4]> },
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Obj { pub id: u64, pub kind: Kind, pub color: Rgba, pub width: f32, pub dashed: bool, pub shadow: bool, pub opacity: f32, /** degrees, around the bbox centre */ pub rot: f32 }
 
 impl Obj {

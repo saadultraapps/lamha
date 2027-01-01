@@ -10,6 +10,7 @@ mod platform;
 mod print;
 mod help;
 mod pdf_read;
+mod view;
 mod render;
 mod selftest;
 mod text;

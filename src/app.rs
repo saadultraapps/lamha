@@ -64,7 +64,7 @@ enum Drag {
 }
 
 #[derive(Default)]
-struct ColorRm { region: Option<Rect>, colors: Vec<Rgba>, tol: f32, soft: f32, key: u64, preview: Option<Pixmap>, active: bool }
+struct ColorRm { region: Option<Rect>, colors: Vec<Rgba>, tol: f32, soft: f32, key: u64, preview: Option<Arc<Pixmap>>, active: bool }
 
 #[derive(PartialEq)]
 enum Dialog { None, Update, Print, Help, Resize, Canvas, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
@@ -79,9 +79,18 @@ pub struct LamhaApp {
     drag: Option<Drag>,
     editing: Option<u64>,
     next_id: u64,
-    tiles: Vec<(TextureHandle, Rect)>,
+    /// the picture on screen in tiles: a tile's texture is made when it first comes into view
+    tiles: Vec<(Option<TextureHandle>, Rect)>,
     tex_key: (usize, u64, u64),
-    composed: Option<Pixmap>,
+    /// the finished picture on screen, what it was drawn from, and how it is shown
+    drawn: Option<crate::view::Drawn>,
+    /// the picture is shown halved this many times (large pictures seen zoomed out)
+    view_k: u32,
+    /// each tile's place in the shown (maybe halved) picture, in pixels
+    tile_px: Vec<tiny_skia::IntRect>,
+    /// a full redraw running on another thread, for the state `key`
+    job: Option<((usize, u64, u64), std::sync::mpsc::Receiver<crate::view::Drawn>)>,
+    tiles_dirty: bool,
     /// while one object is dragged: (object, document change when the drag began) and its own small texture
     live: Option<(u64, u64)>,
     live_tex: Option<(TextureHandle, Rect)>,
@@ -157,7 +166,7 @@ impl LamhaApp {
                 stamp_shape: StampShape::Circle, stamp_style: StampStyle::Solid, fmt: NumFmt::Digits, stamp_size: 44.0,
                 blur: 10.0, pixel: 12.0, spot_dim: 0.6, spot_ellipse: false, hl_color: Rgba([255, 235, 59, 255]), hl_width: 22.0, pen_width: 5.0,
             },
-            sel: None, drag: None, editing: None, next_id: 1, tiles: Vec::new(), tex_key: (usize::MAX, 0, 0), composed: None, live: None, live_tex: None, print: None, print_last: Default::default(), help_topic: 0, help_find: String::new(), esc_pass: u64::MAX,
+            sel: None, drag: None, editing: None, next_id: 1, tiles: Vec::new(), tex_key: (usize::MAX, 0, 0), drawn: None, view_k: 0, tile_px: Vec::new(), job: None, tiles_dirty: false, live: None, live_tex: None, print: None, print_last: Default::default(), help_topic: 0, help_find: String::new(), esc_pass: u64::MAX,
             crop: None, crop_obj: None, area: None, area_clear: false, rot_deg: 0.0, rot_crop: false, canv: None, ctrl_down: false, quad: None, crm: ColorRm { tol: 12.0, soft: 8.0, ..Default::default() }, dialog: Dialog::None, toast: None,
             icons: HashMap::new(), clipboard: arboard::Clipboard::new().ok(), last_style_ckpt: None, space_pan: false, hover_doc: None, dark: false,
             d_w: 0, d_h: 0, d_keep: true, d_pct: 100.0, d_pad: [40; 4], d_pad_each: false, d_pad_color: Some(Rgba::WHITE), cv_mode: 0, cv_w: 0, cv_h: 0, cv_anchor: 4,
@@ -2010,49 +2019,118 @@ impl LamhaApp {
             (None, _) => { self.live = None; self.live_tex = None; }
         }
         let key = match self.live { Some((id, r0)) => (ai, u64::MAX - id, r0 ^ 0x8000_0000_0000_0000), None => (ai, rev, preview_key) };
-        if self.tex_key != key || self.tiles.is_empty() {
-            let hide = self.live.map(|(id, _)| id);
-            let pm = {
-                let pv = if preview_key != 0 { self.crm.preview.clone() } else { None };
-                let dv = &mut self.docs[ai];
-                dv.doc.compose(hide, pv.as_ref())
-            };
-            // very large pictures (long scrolling captures) are shown in tiles, smaller than any graphics card limit
-            let (w, h) = (pm.width(), pm.height());
-            let max_px = 48_000_000f64;
-            let scale = if (w as f64 * h as f64) > max_px { (max_px / (w as f64 * h as f64)).sqrt() as f32 } else { 1.0 };
-            let (sw, sh, data): (u32, u32, Vec<u8>) = if scale < 1.0 {
-                let img = render::pixmap_to_image(&pm);
-                let (tw, th) = (((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
-                let small = image::imageops::resize(&img, tw, th, image::imageops::FilterType::Triangle);
-                // to premultiplied
-                let mut v = small.into_raw();
-                for px in v.chunks_exact_mut(4) { let a = px[3] as u32; for c in 0..3 { px[c] = ((px[c] as u32 * a + 127) / 255) as u8; } }
-                (tw, th, v)
-            } else { (w, h, pm.data().to_vec()) };
-            let tile = (ctx.input(|i| i.max_texture_side) as u32).clamp(512, 4096);
-            let opts = if zoom > 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
-            let mut new_tiles = Vec::new();
-            let mut idx = 0;
-            let mut ty = 0;
-            while ty < sh {
-                let th = tile.min(sh - ty);
-                let mut tx = 0;
-                while tx < sw {
-                    let tw = tile.min(sw - tx);
-                    let mut buf = Vec::with_capacity((tw * th * 4) as usize);
-                    for y in ty..ty + th { let s0 = ((y * sw + tx) * 4) as usize; buf.extend_from_slice(&data[s0..s0 + (tw * 4) as usize]); }
-                    let ci = ColorImage::from_rgba_premultiplied([tw as usize, th as usize], &buf);
-                    let tex = match self.tiles.get_mut(idx) { Some((t, _)) => { t.set(ci, opts); t.clone() } None => ctx.load_texture(format!("doc{}", idx), ci, opts) };
-                    let r = Rect::from_min_max(pos2(tx as f32 / scale, ty as f32 / scale), pos2((tx + tw) as f32 / scale, (ty + th) as f32 / scale));
-                    new_tiles.push((tex, r));
-                    idx += 1; tx += tw;
+        // a full redraw that ran on another thread has finished
+        if let Some((_, rx)) = &self.job {
+            match rx.try_recv() {
+                Ok(d) => {
+                    if let (Some(dv), Some(img)) = (self.docs.get_mut(d.doc), d.from_img.as_ref()) { dv.doc.adopt_base_pm(img, &d.base); }
+                    self.drawn = Some(d); self.job = None; self.tiles_dirty = true;
                 }
-                ty += th;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.job = None; }
+                Err(_) => { ctx.request_repaint_after(Duration::from_millis(30)); }
             }
-            self.tiles = new_tiles;
-            self.tex_key = key;
-            self.composed = Some(pm);
+        }
+        let (iw, ih) = { let s = self.docs[ai].doc.size(); (s.x as u32, s.y as u32) };
+        let want_k = crate::view::shrink_steps(iw, ih, zoom * ctx.pixels_per_point());
+        let tile = (ctx.input(|i| i.max_texture_side) as u32).clamp(512, 2048);
+        let opts = if zoom > 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+        if self.tex_key != key || self.tiles.is_empty() || self.tiles_dirty || self.view_k != want_k {
+            let t_start = Instant::now();
+            let hide = self.live.map(|(id, _)| id);
+            let big = (iw as u64 * ih as u64) > 6_000_000;
+            // the image as a drawable picture: for a big one that conversion also runs on the other thread
+            let base: Result<Arc<Pixmap>, Arc<RgbaImage>> = match (preview_key != 0, self.crm.preview.clone()) {
+                (true, Some(pv)) => Ok(pv),
+                _ => match self.docs[ai].doc.base_pm_ready() { Some(b) => Ok(b), None if big => Err(self.docs[ai].doc.base.clone()), None => Ok(self.docs[ai].doc.base_pixmap()) },
+            };
+            let visible: Vec<Obj> = self.docs[ai].doc.objs.iter().filter(|o| Some(o.id) != hide).cloned().collect();
+            let mut relayout = self.tiles_dirty || self.tiles.is_empty() || self.view_k != want_k;
+            let mut waiting = false;
+            let plan = match &base { Ok(b) => crate::view::plan(self.drawn.as_ref(), ai, b, &visible), Err(_) => crate::view::Plan::Full };
+            match plan {
+                crate::view::Plan::Nothing => {}
+                crate::view::Plan::Area(r) => {
+                    if let Some(d) = self.drawn.as_mut() { crate::view::area(d, &visible, r); }
+                    if !relayout {
+                        // send only the changed part of each tile it touches (tiles not made yet are made from the new picture later)
+                        let b = 1i32 << self.view_k;
+                        if let Some(d) = &self.drawn {
+                            for (idx, tp) in self.tile_px.iter().enumerate() {
+                                let Some((Some(t), _)) = self.tiles.get_mut(idx) else { continue };
+                                let img_r = tiny_skia::IntRect::from_xywh(tp.x() * b, tp.y() * b, tp.width() * b as u32, tp.height() * b as u32);
+                                let Some(inter) = img_r.and_then(|t| t.intersect(&r)) else { continue };
+                                let (px, w, h, sx, sy) = crate::view::shrink(&d.pm, self.view_k, inter);
+                                if w == 0 || h == 0 { continue; }
+                                let ci = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px);
+                                t.set_partial([(sx as i32 - tp.x()).max(0) as usize, (sy as i32 - tp.y()).max(0) as usize], ci, opts);
+                            }
+                        }
+                    }
+                }
+                crate::view::Plan::Full => {
+                    if big {
+                        // drawn on another thread: the window keeps working, and the new picture shows when it is ready
+                        if self.job.as_ref().map(|(k, _)| *k != key).unwrap_or(true) {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let c2 = ctx.clone();
+                            let vis = visible.clone(); let b2 = base.clone();
+                            std::thread::spawn(move || { let d = crate::view::full_from(ai, b2, vis); let _ = tx.send(d); c2.request_repaint(); });
+                            self.job = Some((key, rx));
+                        }
+                        // another picture's tiles must not stay on screen meanwhile
+                        let same = match (&self.drawn, &base) { (Some(d), Ok(b)) => d.doc == ai && Arc::ptr_eq(&d.base, b), (Some(d), Err(_)) => d.doc == ai && self.docs[ai].doc.base_pm_ready().map(|b| Arc::ptr_eq(&b, &d.base)).unwrap_or(false), _ => false };
+                        if !same { self.tiles.clear(); self.tile_px.clear(); }
+                        waiting = true;
+                        relayout = false;
+                    } else if let Ok(b) = base.clone() {
+                        self.drawn = Some(crate::view::full(ai, b, visible.clone()));
+                        relayout = true;
+                    }
+                }
+            }
+            if relayout && self.drawn.is_some() {
+                // cut the (maybe halved) picture into tiles; their textures are made as they come into view
+                let k = want_k; let b = 1u32 << k;
+                let (sw, sh) = (iw.div_ceil(b), ih.div_ceil(b));
+                let mut new_tiles = Vec::new(); let mut new_px = Vec::new();
+                let mut ty = 0;
+                while ty < sh {
+                    let th = tile.min(sh - ty); let mut tx = 0;
+                    while tx < sw {
+                        let tw = tile.min(sw - tx);
+                        let r = Rect::from_min_max(pos2((tx * b) as f32, (ty * b) as f32), pos2(((tx + tw) * b).min(iw) as f32, ((ty + th) * b).min(ih) as f32));
+                        new_tiles.push((None, r));
+                        new_px.push(tiny_skia::IntRect::from_xywh(tx as i32, ty as i32, tw, th).unwrap());
+                        tx += tw;
+                    }
+                    ty += th;
+                }
+                self.tiles = new_tiles; self.tile_px = new_px; self.view_k = k; self.tiles_dirty = false;
+            }
+            if !waiting { self.tex_key = key; }
+            let ms = t_start.elapsed().as_millis();
+            if ms > 120 || std::env::var_os("LAMHA_PERF").is_some() { crate::log(&format!("redraw of {}x{} took {} ms (shown halved {} times)", iw, ih, ms, self.view_k)); }
+        }
+        // make the textures of the tiles that are in view (all of them while the picture is being turned)
+        if let Some(d) = &self.drawn {
+            let t0 = Instant::now();
+            let all = self.tool == Tool::Rotate;
+            let b = 1i32 << self.view_k;
+            let mut made = 0;
+            for (idx, (t, r)) in self.tiles.iter_mut().enumerate() {
+                if t.is_some() { continue; }
+                let sr = Rect::from_min_max(to_scr(r.min), to_scr(r.max));
+                if !all && !sr.intersects(rect) { continue; }
+                let Some(tp) = self.tile_px.get(idx) else { continue };
+                let Some(src) = tiny_skia::IntRect::from_xywh(tp.x() * b, tp.y() * b, (tp.width() * b as u32).min(iw - (tp.x() * b) as u32), (tp.height() * b as u32).min(ih - (tp.y() * b) as u32)) else { continue };
+                let (px, w, h, _, _) = crate::view::shrink(&d.pm, self.view_k, src);
+                let ci = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px);
+                *t = Some(ctx.load_texture(format!("doc{}", idx), ci, opts));
+                made += 1;
+            }
+            if made > 0 && std::env::var_os("LAMHA_PERF").is_some() { crate::log(&format!("made {} tiles in {} ms", made, t0.elapsed().as_millis())); }
+        } else if self.job.is_some() {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, tr("Preparing the picture…"), FontId::proportional(15.0), Color32::from_gray(150));
         }
         let painter = ui.painter_at(rect);
         // soft shadow and checkerboard behind transparent images
@@ -2075,6 +2153,7 @@ impl LamhaApp {
             let c = img_rect.center(); let (sn, cs) = self.rot_deg.to_radians().sin_cos();
             let rotp = |q: Pos2| { let v = q - c; c + vec2(v.x * cs - v.y * sn, v.x * sn + v.y * cs) };
             for (t, r) in &self.tiles {
+                let Some(t) = t else { continue };
                 let sr = Rect::from_min_max(to_scr(r.min), to_scr(r.max));
                 let mut m = egui::Mesh::with_texture(t.id());
                 for (q, uv) in [(sr.left_top(), pos2(0.0, 0.0)), (sr.right_top(), pos2(1.0, 0.0)), (sr.right_bottom(), pos2(1.0, 1.0)), (sr.left_bottom(), pos2(0.0, 1.0))] {
@@ -2088,6 +2167,7 @@ impl LamhaApp {
             painter.rect_stroke(Rect::from_center_size(c, vec2(nw, nh)), 0.0, Stroke::new(2.0_f32, Color32::from_rgb(61, 139, 255)), StrokeKind::Outside);
         } else {
             for (t, r) in &self.tiles {
+                let Some(t) = t else { continue };
                 let sr = Rect::from_min_max(to_scr(r.min), to_scr(r.max));
                 if sr.intersects(rect) { painter.image(t.id(), sr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE); }
             }
@@ -2243,7 +2323,7 @@ impl LamhaApp {
                 painter.line_segment([pts[0].lerp(pts[1], f), pts[3].lerp(pts[2], f)], s); painter.line_segment([pts[0].lerp(pts[3], f), pts[1].lerp(pts[2], f)], s); }
             for p in &pts { painter.circle(*p, 9.0, Color32::from_rgba_unmultiplied(61, 139, 255, 90), Stroke::new(2.5_f32, Color32::WHITE)); }
             // magnifier while dragging a corner
-            if let (Some(Drag::Handle { h: Handle::Quad(i), .. }), Some((t, tr_))) = (&self.drag, self.tiles.iter().find(|(_, r)| r.expand(1.0).contains(q[match &self.drag { Some(Drag::Handle { h: Handle::Quad(i), .. }) => *i as usize, _ => 0 }]))) {
+            if let (Some(Drag::Handle { h: Handle::Quad(i), .. }), Some((Some(t), tr_))) = (&self.drag, self.tiles.iter().find(|(t, r)| t.is_some() && r.expand(1.0).contains(q[match &self.drag { Some(Drag::Handle { h: Handle::Quad(i), .. }) => *i as usize, _ => 0 }]))) {
                 let c = q[*i as usize]; let sp = pts[*i as usize];
                 let mag = Rect::from_center_size(sp + vec2(if sp.x > rect.center().x { -110.0 } else { 110.0 }, -90.0), Vec2::splat(140.0));
                 let span = 140.0 / (zoom * 4.0);
@@ -2283,7 +2363,7 @@ impl LamhaApp {
         if k != self.crm.key || self.crm.preview.is_none() {
             let d = &self.docs[self.active].doc;
             let img = ops::remove_colors(&d.base, self.crm.region, &self.crm.colors, self.crm.tol, self.crm.soft);
-            self.crm.preview = Some(render::image_to_pixmap(&img));
+            self.crm.preview = Some(Arc::new(render::image_to_pixmap(&img)));
             self.crm.key = k;
         }
         k
@@ -2529,7 +2609,7 @@ impl LamhaApp {
                 }
             }
             Tool::Eyedrop | Tool::RemoveColors => {
-                if let Some(pm) = &self.composed {
+                if let Some(pm) = self.drawn.as_ref().map(|d| &d.pm) {
                     let (x, y) = (p.x.floor() as i64, p.y.floor() as i64);
                     // pick from the original pixels when removing colours
                     let c = if self.tool == Tool::RemoveColors { let b = &self.docs[ai].doc.base; if x >= 0 && y >= 0 && (x as u32) < b.width() && (y as u32) < b.height() { let q = b.get_pixel(x as u32, y as u32); Some(Rgba([q[0], q[1], q[2], 255])) } else { None } }

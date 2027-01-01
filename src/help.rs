@@ -9,6 +9,7 @@ pub const TOPICS: &[Topic] = &[
         ("Take a screenshot with a shortcut key or from the tray menu. The picture opens in the editor, where you can draw on it, fix it and save it.", "خذ لقطة شاشة بمفتاح اختصار أو من قائمة الأيقونة. تُفتح الصورة في المحرر، وفيه ترسم عليها وتعدّلها وتحفظها."),
         ("Every open image has its own tab at the top. Each tab keeps its own undo history.", "لكل صورة مفتوحة تبويب خاص بها في الأعلى، ولكل تبويب سجل تراجع مستقل."),
         ("The window opens at the size it had when you last closed it.", "تفتح النافذة بالحجم الذي كانت عليه عند آخر إغلاق."),
+        ("Very large pictures stay quick: only the part that changes is drawn again, a zoomed-out picture is shown from a smaller copy, and a big redraw happens in the background. Saving and printing always use the full picture.", "الصور الكبيرة جداً تبقى سريعة: يُعاد رسم الجزء الذي تغيّر فقط، وتُعرض الصورة المصغّرة من نسخة أصغر، والرسم الكبير يتم في الخلفية. والحفظ والطباعة يستعملان الصورة كاملة دائماً."),
     ]},
     Topic { en: "Taking screenshots", ar: "التقاط الشاشة", lines: &[
         ("Region (Ctrl+Shift+1): drag a box around the part you want. Print Screen does the same when it is turned on in settings.", "منطقة (Ctrl+Shift+1): اسحب مربعاً حول الجزء الذي تريده. زر Print Screen يفعل نفس الشيء إذا كان مفعّلاً في الإعدادات."),
@@ -84,17 +85,19 @@ pub const TOPICS: &[Topic] = &[
         ("After saving, Lamha offers to open the folder or the file, with one question for a group.", "بعد الحفظ يعرض لمحة فتح المجلد أو الملف، بسؤال واحد للمجموعة."),
         ("File, Recent files lists the last ten files you saved.", "ملف، الملفات الأخيرة تعرض آخر عشرة ملفات حفظتها."),
         ("Copy (Ctrl+C) puts the finished picture on the clipboard, to paste anywhere.", "نسخ (Ctrl+C) يضع الصورة النهائية في الحافظة لتلصقها في أي مكان."),
+        ("Smaller files, in Settings, Saving: store the pictures in PDF files as JPEG, shrink large pictures when saving, and pack PNG files tighter.", "ملفات أصغر، من الإعدادات > الحفظ: حفظ الصور داخل ملفات PDF بصيغة JPEG، وتصغير الصور الكبيرة عند الحفظ، وضغط ملفات PNG أكثر."),
     ]},
     Topic { en: "Printing", ar: "الطباعة", lines: &[
         ("Print (Ctrl+P) opens the print window with a preview of every page.", "طباعة (Ctrl+P) تفتح نافذة الطباعة مع معاينة لكل صفحة."),
         ("Print this image, all open images, or only the ones you tick.", "اطبع هذه الصورة، أو كل الصور المفتوحة، أو الصور التي تحددها فقط."),
         ("Image size: fit the page, fill it (the edges are cut), half page, quarter page, actual size, or your own size in centimetres.", "حجم الصورة: ملاءمة الصفحة، أو ملؤها (تُقص الأطراف)، أو نصف صفحة، أو ربع صفحة، أو الحجم الحقيقي، أو حجم تحدده بالسنتيمتر."),
-        ("Put 2 to 9 images on each page, side by side or one under another.", "ضع من 2 إلى 9 صور في كل صفحة، جنباً إلى جنب أو واحدة تحت الأخرى."),
+        ("Type how many images go on each page (up to 30), and how many copies of each image, for example four copies of one photo on one page. Lamha picks the best grid, or puts them side by side or one under another.", "اكتب عدد الصور في كل صفحة (حتى 30)، وعدد النسخ من كل صورة، مثلاً أربع نسخ من صورة واحدة في صفحة واحدة. لمحة يختار أفضل توزيع، أو يضعها جنباً إلى جنب أو واحدة تحت الأخرى."),
+        ("Every number has - and + buttons beside it, and you can still type it. Image size, sides of the paper and More fold open and closed.", "كل رقم بجانبه زرا - و +، ويمكنك كتابته أيضاً. حجم الصورة ووجها الورقة والمزيد أقسام تفتح وتُغلق."),
         ("Choose the paper (A4, A3, A5, Letter, Legal), portrait or landscape, copies and margin.", "اختر الورق (A4 أو A3 أو A5 أو Letter أو Legal)، طولي أو عرضي، عدد النسخ والهامش."),
         ("Extras: the file name under each image, cutting lines, and black and white. Printer settings opens your printer's own options.", "إضافات: اسم الملف تحت كل صورة، خطوط القص، والأبيض والأسود. زر إعدادات الطابعة يفتح خيارات الطابعة نفسها."),
         ("Poster on several pages: one image made big across pages across and down, with a strip repeated on each page to glue them together.", "ملصق على عدة صفحات: صورة واحدة مكبّرة على عدد من الصفحات بالعرض والطول، مع جزء متكرر في كل صفحة لتلصقها ببعض."),
         ("The file name and date at the top, the page number at the bottom, and printing on both sides of the paper when your printer can.", "اسم الملف والتاريخ في الأعلى، ورقم الصفحة في الأسفل، والطباعة على وجهي الورقة إذا كانت طابعتك تدعم ذلك."),
-        ("Save as PDF keeps exactly the same pages in a PDF file, without a printer.", "حفظ كـ PDF يحفظ نفس الصفحات تماماً في ملف PDF بدون طابعة."),
+        ("Save as PDF keeps exactly the same pages in a PDF file, without a printer. Under More, choose its sharpness: a smaller file or print quality.", "حفظ كـ PDF يحفظ نفس الصفحات تماماً في ملف PDF بدون طابعة. ومن المزيد تختار وضوحه: ملف أصغر أو جودة طباعة."),
     ]},
     Topic { en: "PDF files", ar: "ملفات PDF", lines: &[
         ("Open a PDF (Ctrl+O, drag it onto the window, or open it with Lamha): every page opens as its own image.", "افتح ملف PDF (Ctrl+O، أو اسحبه إلى النافذة، أو افتحه بلمحة): تُفتح كل صفحة كصورة مستقلة."),
@@ -111,6 +114,7 @@ pub const TOPICS: &[Topic] = &[
         ("Ctrl+plus and Ctrl+minus zoom, Ctrl+0 or Home fits the picture to the window, Ctrl+1 shows it at actual size.", "Ctrl+زائد وCtrl+ناقص للتكبير والتصغير، Ctrl+0 أو Home لملاءمة الصورة للنافذة، Ctrl+1 للحجم الحقيقي."),
         ("Each tool has its own letter, shown when you point at its button: V, L, H, A, R, P, M, T, N, B, X, S, C, K, O, G, I, E.", "لكل أداة حرف خاص يظهر عند الوقوف على زرها: V وL وH وA وR وP وM وT وN وB وX وS وC وK وO وG وI وE."),
         ("F1 opens this guide. F2 opens Resize.", "F1 يفتح هذا الشرح. F2 يفتح تغيير الحجم."),
+        ("In any window, such as Print or Save all, Enter presses the main button and Esc cancels. Tab moves between the buttons. While a window is open, the editor behind it waits.", "في أي نافذة، مثل الطباعة أو حفظ الكل، Enter يضغط الزر الرئيسي وEsc يلغي، وTab ينتقل بين الأزرار. وطالما النافذة مفتوحة، يتوقف المحرر خلفها."),
     ]},
     Topic { en: "Tool bar and mouse", ar: "شريط الأدوات والماوس", lines: &[
         ("In Settings, Tool bar and mouse, choose the icon size, which tools show, and the layout: one bar, two rows, or a top bar with a side bar.", "من الإعدادات، تبويب شريط الأدوات والماوس، اختر حجم الأيقونات، والأدوات الظاهرة، وشكل الشريط: شريط واحد، أو صفين، أو شريط علوي مع شريط جانبي."),
