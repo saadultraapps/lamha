@@ -71,7 +71,7 @@ pub fn open_clipboard(sh: &Shared) -> bool {
 pub fn save_capture(sh: &Shared, img: &RgbaImage, name: &str) -> Result<PathBuf, String> {
     let s = sh.settings.lock().unwrap().clone();
     let p = crate::app::unique_path(std::path::Path::new(&s.save_dir), name, &s.format);
-    crate::app::save_image(img, &p, s.jpg_quality)?;
+    crate::app::save_image(img, &p, &s.export())?;
     crate::config::recent_add(&p);
     Ok(p)
 }

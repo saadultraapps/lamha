@@ -29,8 +29,12 @@ pub struct PrintSettings {
     pub landscape: bool,
     pub copies: u32,
     pub per_page: u32,
-    /// for 2 and 3 per page: side by side (true) or one under another
-    pub side_by_side: bool,
+    /// 0 the grid that fits best, 1 all side by side, 2 all one under another
+    pub arrange: u8,
+    /// how many times each image is printed (filling places on the page)
+    pub repeat: u32,
+    /// dots per inch for "Save as PDF"
+    pub pdf_dpi: u32,
     pub size: SizeMode,
     pub custom_w_cm: f32,
     pub custom_h_cm: f32,
@@ -52,7 +56,7 @@ pub struct PrintSettings {
 
 impl Default for PrintSettings {
     fn default() -> Self {
-        PrintSettings { paper: 0, landscape: false, copies: 1, per_page: 1, side_by_side: true, size: SizeMode::Fit, custom_w_cm: 10.0, custom_h_cm: 7.5,
+        PrintSettings { paper: 0, landscape: false, copies: 1, per_page: 1, arrange: 0, repeat: 1, pdf_dpi: 150, size: SizeMode::Fit, custom_w_cm: 10.0, custom_h_cm: 7.5,
             margin_mm: 10.0, gap_mm: 5.0, captions: false, cut_lines: false, gray: false,
             header_footer: false, duplex: 0, poster_cols: 2, poster_rows: 2, poster_overlap_mm: 5.0 }
     }
@@ -78,15 +82,23 @@ impl PrintSettings {
     /// Columns and rows of places on one page
     pub fn grid(&self) -> (u32, u32) {
         let n = self.per_page.max(1);
-        let wide = self.landscape;
-        match n {
-            1 => (1, 1),
-            2 | 3 => if self.side_by_side { (n, 1) } else { (1, n) },
-            4 => (2, 2),
-            6 => if wide { (3, 2) } else { (2, 3) },
-            8 => if wide { (4, 2) } else { (2, 4) },
-            9 => (3, 3),
-            n => { let c = (n as f32).sqrt().ceil() as u32; (c, n.div_ceil(c)) }
+        match self.arrange {
+            1 => (n, 1),
+            2 => (1, n),
+            _ => {
+                // the grid whose places come closest to the usual shape of a picture (a bit wider than tall)
+                let a = print_area(self);
+                let mut best = (1, n); let mut score = f32::MAX;
+                for c in 1..=n {
+                    let r = n.div_ceil(c);
+                    if (c - 1) * r >= n { continue; }
+                    let cell = (a.width() / c as f32) / (a.height() / r as f32);
+                    let waste = (c * r - n) as f32 * 0.6;
+                    let sc = (cell.ln() - 1.4f32.ln()).abs() + waste;
+                    if sc < score { score = sc; best = (c, r); }
+                }
+                best
+            }
         }
     }
 }
@@ -104,7 +116,13 @@ pub const HEADER_MM: f32 = 8.0;
 
 pub fn layout(s: &PrintSettings, sizes: &[(u32, u32)]) -> Vec<Vec<Placed>> {
     let area = print_area(s);
-    if s.size == SizeMode::Poster { return poster(s, area, sizes); }
+    // each image as many times as asked, one after another
+    let rep = s.repeat.clamp(1, 100) as usize;
+    let order: Vec<usize> = (0..sizes.len()).flat_map(|i| std::iter::repeat_n(i, rep)).collect();
+    let sizes: Vec<(u32, u32)> = order.iter().map(|&i| sizes[i]).collect();
+    let sizes = &sizes[..];
+    if s.size == SizeMode::Poster { return poster(s, area, sizes, &order); }
+
     let (cols, rows) = s.grid();
     let per = (cols * rows) as usize;
     let gap = s.gap_mm.max(0.0);
@@ -143,7 +161,7 @@ pub fn layout(s: &PrintSettings, sizes: &[(u32, u32)]) -> Vec<Vec<Placed>> {
                 } else { room.center() };
                 (Rect::from_center_size(c, size), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))
             };
-            page.push(Placed { image: chunk_i * per + k, cell, dest, src });
+            page.push(Placed { image: order[chunk_i * per + k], cell, dest, src });
         }
         pages.push(page);
     }
@@ -151,7 +169,7 @@ pub fn layout(s: &PrintSettings, sizes: &[(u32, u32)]) -> Vec<Vec<Placed>> {
 }
 
 /// Each image spread over columns x rows pages, as big as that allows, each page showing its own part
-fn poster(s: &PrintSettings, area: Rect, sizes: &[(u32, u32)]) -> Vec<Vec<Placed>> {
+fn poster(s: &PrintSettings, area: Rect, sizes: &[(u32, u32)], order: &[usize]) -> Vec<Vec<Placed>> {
     let (cols, rows) = (s.poster_cols.clamp(1, 10), s.poster_rows.clamp(1, 10));
     let ov = s.poster_overlap_mm.clamp(0.0, area.width().min(area.height()) / 3.0);
     // every page after the first repeats `ov` mm of the one before it
@@ -159,6 +177,7 @@ fn poster(s: &PrintSettings, area: Rect, sizes: &[(u32, u32)]) -> Vec<Vec<Placed
     let total = vec2(step.x * cols as f32 + ov, step.y * rows as f32 + ov);
     let mut pages = Vec::new();
     for (i, &(iw, ih)) in sizes.iter().enumerate() {
+        let i = order[i];
         let (iw, ih) = (iw.max(1) as f32, ih.max(1) as f32);
         let k = (total.x / iw).min(total.y / ih);
         let size = vec2(iw * k, ih * k);
@@ -194,10 +213,18 @@ mod tests {
         let p = layout(&s, &sizes);
         assert_eq!((p.len(), p[1].len()), (2, 1));
         assert_eq!(p[1][0].image, 4);
+        // one image four times on one page
+        let s4 = PrintSettings { per_page: 4, repeat: 4, ..Default::default() };
+        let p4 = layout(&s4, &sizes[..1]);
+        assert_eq!((p4.len(), p4[0].len(), p4[0][3].image), (1, 4, 0));
+        // any number per page: 5 makes a grid with room for 5
+        let s5 = PrintSettings { per_page: 5, ..Default::default() };
+        let (c, r) = s5.grid();
+        assert!(c * r >= 5 && (c - 1) * r < 5);
         // filling crops the source
         s.size = SizeMode::Fill;
         let p = layout(&s, &sizes);
-        assert!(p[0][0].src.width() < 1.0);
+        assert!(p[0][0].src.width() < 1.0 || p[0][0].src.height() < 1.0);
         // half a page, landscape: the left half
         let s2 = PrintSettings { landscape: true, size: SizeMode::HalfPage, ..Default::default() };
         let p = layout(&s2, &sizes[..1]);

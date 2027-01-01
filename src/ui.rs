@@ -246,6 +246,41 @@ pub fn seg<T: PartialEq + Copy>(ui: &mut Ui, cur: &mut T, opts: &[(T, &str)]) ->
 pub fn primary(ui: &mut Ui, text: &str, p: &Pal) -> Response {
     ui.add(egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::NONE).min_size(Vec2::new(90.0, 30.0)))
 }
+/// A number with - and + buttons beside it (and typing still works)
+pub fn stepper<N: egui::emath::Numeric + std::ops::Add<Output = N> + std::ops::Sub<Output = N>>(ui: &mut Ui, v: &mut N, range: std::ops::RangeInclusive<N>, step: N) -> bool {
+    let (lo, hi) = (*range.start(), *range.end());
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let b = |ui: &mut Ui, t: &str, en: bool| ui.add_enabled(en, egui::Button::new(egui::RichText::new(t).strong()).min_size(Vec2::new(24.0, 22.0))).clicked();
+        if b(ui, "-", *v > lo) { let n = *v - step; *v = if n < lo { lo } else { n }; changed = true; }
+        changed |= ui.add(egui::DragValue::new(v).range(range).speed(step.to_f64() * 0.2)).changed();
+        if b(ui, "+", *v < hi) { let n = *v + step; *v = if n > hi { hi } else { n }; changed = true; }
+    });
+    changed
+}
+/// A button whose label also shows its key, in a lighter colour ("Apply  Enter", "Cancel  Esc")
+fn keyed(ui: &Ui, text: &str, key: &str, color: Color32) -> egui::text::LayoutJob {
+    let font = TextStyle::Button.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    let (a, b) = if crate::i18n::rtl() { (key, text) } else { (text, key) };
+    let dim = color.gamma_multiply(0.6);
+    job.append(a, 0.0, egui::TextFormat { font_id: if a == key { FontId::proportional(font.size - 2.0) } else { font.clone() }, color: if a == key { dim } else { color }, valign: egui::Align::Center, ..Default::default() });
+    job.append(b, 10.0, egui::TextFormat { font_id: if b == key { FontId::proportional(font.size - 2.0) } else { font.clone() }, color: if b == key { dim } else { color }, valign: egui::Align::Center, ..Default::default() });
+    job
+}
+/// The main button of a window: also pressed by Enter (when no box or button has the keyboard)
+pub fn primary_key(ui: &mut Ui, text: &str, p: &Pal, enter: bool, enabled: bool) -> bool {
+    let job = keyed(ui, text, "Enter", Color32::WHITE);
+    let r = ui.add_enabled(enabled, egui::Button::new(job).fill(p.accent).stroke(Stroke::NONE).min_size(Vec2::new(90.0, 30.0)));
+    enabled && (r.clicked() || enter)
+}
+/// Cancel or close: Esc does the same
+pub fn cancel_key(ui: &mut Ui, text: &str) -> Response {
+    let c = ui.visuals().widgets.inactive.fg_stroke.color;
+    let job = keyed(ui, text, "Esc", c);
+    ui.add(egui::Button::new(job).min_size(Vec2::new(80.0, 30.0)))
+}
 pub fn button(ui: &mut Ui, text: &str) -> Response { ui.add(egui::Button::new(text).min_size(Vec2::new(80.0, 30.0))) }
 /// Paragraph that wraps correctly in Arabic (each line is shaped separately)
 pub fn para(ui: &mut Ui, key: &'static str, color: Color32) { para_text(ui, crate::i18n::raw(key), color) }

@@ -61,6 +61,27 @@ pub struct Settings {
     pub shots_v3: bool,
     /// a version the person chose to skip
     pub skip_version: String,
+    /// smaller files: PDF pages as JPEG at this quality (0 = lossless), pictures no longer than this on their long side (0 = as they are),
+    /// and PNG packed as tightly as possible
+    pub pdf_quality: u8,
+    pub max_side: u32,
+    pub png_small: bool,
+}
+impl Settings {
+    pub fn export(&self) -> Export { Export { jpg_q: self.jpg_quality, pdf_q: self.pdf_quality, max_side: self.max_side, png_small: self.png_small } }
+}
+/// How saved files are made smaller
+#[derive(Clone, Copy, Debug)]
+pub struct Export { pub jpg_q: u8, pub pdf_q: u8, pub max_side: u32, pub png_small: bool }
+impl Export {
+    /// the picture itself, or a smaller copy when it is longer than max_side
+    pub fn fit<'a>(&self, img: &'a image::RgbaImage) -> std::borrow::Cow<'a, image::RgbaImage> {
+        let (w, h) = img.dimensions();
+        let m = w.max(h);
+        if self.max_side == 0 || m <= self.max_side { return std::borrow::Cow::Borrowed(img); }
+        let k = self.max_side as f32 / m as f32;
+        std::borrow::Cow::Owned(image::imageops::resize(img, ((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1), image::imageops::FilterType::Lanczos3))
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -69,7 +90,7 @@ impl Default for Settings {
             hk_scroll: "Ctrl+Shift+4".into(), hk_repeat: "Ctrl+Shift+5".into(), hk_paste: "Ctrl+Shift+6".into(), use_print_screen: true,
             after_capture: AfterCapture::Edit, save_dir: default_save_dir().to_string_lossy().into(), format: "png".into(),
             jpg_quality: 92, close_to_tray: true, start_with_windows: false, scroll_delay_ms: 600, scroll_notches: 4, scroll_max_frames: 80, scroll_manual: false,
-            lang: default_lang(), theme: "system".into(), prtsc: "region".into(), ask_after_save: true, auto_save: false, tb_layout: 0, tb_icon: 22, tb_hidden: Vec::new(), tb_top: ["Crop", "Perspective", "Rotate", "Canvas", "Eyedrop", "RemoveColors"].iter().map(|s| s.to_string()).collect(), cap_bar: true, after_edit: true, after_save: false, after_copy: false, after_v2: false, rb_click: 0, rb_double: "Select".into(), check_updates: true, name_prefix: "SSLamha".into(), shots_v3: false, skip_version: String::new(),
+            lang: default_lang(), theme: "system".into(), prtsc: "region".into(), ask_after_save: true, auto_save: false, tb_layout: 0, tb_icon: 22, tb_hidden: Vec::new(), tb_top: ["Crop", "Perspective", "Rotate", "Canvas", "Eyedrop", "RemoveColors"].iter().map(|s| s.to_string()).collect(), cap_bar: true, after_edit: true, after_save: false, after_copy: false, after_v2: false, rb_click: 0, rb_double: "Select".into(), check_updates: true, name_prefix: "SSLamha".into(), shots_v3: false, skip_version: String::new(), pdf_quality: 0, max_side: 0, png_small: false,
         }
     }
 }

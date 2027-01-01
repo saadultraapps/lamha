@@ -3,13 +3,16 @@ use flate2::{write::ZlibEncoder, Compression};
 use image::RgbaImage;
 use std::io::Write;
 
-pub fn write_pdf(path: &std::path::Path, pages: &[&RgbaImage]) -> std::io::Result<()> {
+pub fn write_pdf(path: &std::path::Path, pages: &[&RgbaImage]) -> std::io::Result<()> { write_pdf_q(path, pages, 0) }
+/// `jpeg`: 0 keeps the pictures exact, 1 to 100 stores them as JPEG at that quality (much smaller files)
+pub fn write_pdf_q(path: &std::path::Path, pages: &[&RgbaImage], jpeg: u8) -> std::io::Result<()> {
     // 96 dpi screen pixels -> points
     let sized: Vec<(&RgbaImage, f32, f32)> = pages.iter().map(|i| (*i, i.width() as f32 * 0.75, i.height() as f32 * 0.75)).collect();
-    write_pdf_sized(path, &sized)
+    write_pdf_sized_q(path, &sized, jpeg)
 }
 /// Each page with its own size in points (1/72 inch)
-pub fn write_pdf_sized(path: &std::path::Path, pages: &[(&RgbaImage, f32, f32)]) -> std::io::Result<()> {
+pub fn write_pdf_sized(path: &std::path::Path, pages: &[(&RgbaImage, f32, f32)]) -> std::io::Result<()> { write_pdf_sized_q(path, pages, 0) }
+pub fn write_pdf_sized_q(path: &std::path::Path, pages: &[(&RgbaImage, f32, f32)], jpeg: u8) -> std::io::Result<()> {
     let mut out: Vec<u8> = Vec::new();
     let mut offsets: Vec<usize> = Vec::new();
     out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -39,10 +42,17 @@ pub fn write_pdf_sized(path: &std::path::Path, pages: &[(&RgbaImage, f32, f32)])
             let a = p[3] as u32;
             for c in 0..3 { rgb.push(((p[c] as u32 * a + 255 * (255 - a)) / 255) as u8); }
         }
-        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
-        z.write_all(&rgb)?;
-        let data = z.finish()?;
-        let mut body = format!("<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n", w, h, data.len()).into_bytes();
+        let (data, filter) = if jpeg > 0 {
+            let mut v = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut v, jpeg.min(100));
+            enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8).map_err(std::io::Error::other)?;
+            (v, "/DCTDecode")
+        } else {
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::best());
+            z.write_all(&rgb)?;
+            (z.finish()?, "/FlateDecode")
+        };
+        let mut body = format!("<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter {} /Length {} >>\nstream\n", w, h, filter, data.len()).into_bytes();
         body.extend_from_slice(&data);
         body.extend_from_slice(b"\nendstream");
         obj(&mut out, &mut offsets, pid + 2, &body);

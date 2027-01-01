@@ -281,9 +281,10 @@ impl LamhaApp {
     fn save_pdf_group(&mut self, group: u64, path: &Path) -> Result<usize, String> {
         let mut idx: Vec<usize> = (0..self.docs.len()).filter(|&i| self.docs[i].doc.pdf.as_ref().map(|o| o.group) == Some(group)).collect();
         idx.sort_by_key(|&i| self.docs[i].doc.pdf.as_ref().map(|o| o.page).unwrap_or(0));
-        let imgs: Vec<(RgbaImage, f32, f32)> = idx.iter().map(|&i| { let d = &mut self.docs[i].doc; let o = d.pdf.clone().unwrap(); (d.flatten(), o.pt_w, o.pt_h) }).collect();
+        let ex = self.shared.settings.lock().unwrap().export();
+        let imgs: Vec<(RgbaImage, f32, f32)> = idx.iter().map(|&i| { let d = &mut self.docs[i].doc; let o = d.pdf.clone().unwrap(); (ex.fit(&d.flatten()).into_owned(), o.pt_w, o.pt_h) }).collect();
         let sized: Vec<(&RgbaImage, f32, f32)> = imgs.iter().map(|(i, w, h)| (i, *w, *h)).collect();
-        crate::pdf::write_pdf_sized(path, &sized).map_err(|e| e.to_string())?;
+        crate::pdf::write_pdf_sized_q(path, &sized, ex.pdf_q).map_err(|e| e.to_string())?;
         for &i in &idx { let d = &mut self.docs[i].doc; d.saved_path = Some(path.to_path_buf()); d.dirty = false; }
         Ok(idx.len())
     }
@@ -394,7 +395,7 @@ impl LamhaApp {
             return;
         }
         let img = dv.doc.flatten();
-        match save_image(&img, &path, s.jpg_quality) {
+        match save_image(&img, &path, &s.export()) {
             Ok(()) => {
                 dv.doc.saved_path = Some(path.clone()); dv.doc.dirty = false;
                 crate::config::recent_add(&path);
@@ -406,13 +407,13 @@ impl LamhaApp {
     }
     fn save_all(&mut self) {
         self.finish_text();
-        let fmt = self.sa_format.clone(); let dir = PathBuf::from(&self.sa_dir); let q = self.shared.settings.lock().unwrap().jpg_quality;
+        let fmt = self.sa_format.clone(); let dir = PathBuf::from(&self.sa_dir); let ex = self.shared.settings.lock().unwrap().export();
         let _ = std::fs::create_dir_all(&dir);
         if fmt == "pdf" && self.sa_one_pdf {
-            let imgs: Vec<(RgbaImage, f32, f32)> = self.docs.iter_mut().map(|d| { let i = d.doc.flatten(); let (w, h) = d.doc.pdf.as_ref().map(|o| (o.pt_w, o.pt_h)).unwrap_or((i.width() as f32 * 0.75, i.height() as f32 * 0.75)); (i, w, h) }).collect();
+            let imgs: Vec<(RgbaImage, f32, f32)> = self.docs.iter_mut().map(|d| { let i = ex.fit(&d.doc.flatten()).into_owned(); let (w, h) = d.doc.pdf.as_ref().map(|o| (o.pt_w, o.pt_h)).unwrap_or((i.width() as f32 * 0.75, i.height() as f32 * 0.75)); (i, w, h) }).collect();
             let refs: Vec<(&RgbaImage, f32, f32)> = imgs.iter().map(|(i, w, h)| (i, *w, *h)).collect();
             let p = unique_path(&dir, &format!("Lamha_{}", platform::stamp()), "pdf");
-            match crate::pdf::write_pdf_sized(&p, &refs) {
+            match crate::pdf::write_pdf_sized_q(&p, &refs, ex.pdf_q) {
                 Ok(()) => { for d in self.docs.iter_mut() { d.doc.dirty = false; } crate::config::recent_add(&p); let n = refs.len(); self.after_save(p, n.max(2)); }
                 Err(e) => self.say(i18n::trf("Could not save: {}", &[&e])),
             }
@@ -422,7 +423,7 @@ impl LamhaApp {
         for d in self.docs.iter_mut() {
             let p = unique_path(&dir, &d.doc.name, &fmt);
             let img = d.doc.flatten();
-            match save_image(&img, &p, q) { Ok(()) => { n += 1; d.doc.dirty = false; crate::config::recent_add(&p); d.doc.saved_path = Some(p.clone()); last = Some(p); } Err(e) => { fails += 1; err = e; } }
+            match save_image(&img, &p, &ex) { Ok(()) => { n += 1; d.doc.dirty = false; crate::config::recent_add(&p); d.doc.saved_path = Some(p.clone()); last = Some(p); } Err(e) => { fails += 1; err = e; } }
         }
         if fails > 0 { self.say(i18n::trf("Saved {} images, {} failed: {}", &[&n, &fails, &err])); }
         else if let Some(p) = last { self.after_save(p, n.max(2)); }
@@ -558,8 +559,11 @@ pub fn unique_path(dir: &Path, name: &str, ext: &str) -> PathBuf {
     while p.exists() { p = dir.join(format!("{}_{}.{}", clean, i, ext)); i += 1; }
     p
 }
-pub fn save_image(img: &RgbaImage, path: &Path, jpg_q: u8) -> Result<(), String> {
+pub fn save_image(img: &RgbaImage, path: &Path, ex: &crate::config::Export) -> Result<(), String> {
     if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+    let img = ex.fit(img);
+    let img: &RgbaImage = &img;
+    let jpg_q = ex.jpg_q;
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "png".into());
     let on_white = || {
         let mut rgb = image::RgbImage::new(img.width(), img.height());
@@ -567,13 +571,19 @@ pub fn save_image(img: &RgbaImage, path: &Path, jpg_q: u8) -> Result<(), String>
         rgb
     };
     match ext.as_str() {
-        "pdf" => crate::pdf::write_pdf(path, &[img]).map_err(|e| e.to_string()),
+        "pdf" => crate::pdf::write_pdf_q(path, &[img], ex.pdf_q).map_err(|e| e.to_string()),
         "jpg" | "jpeg" => {
             let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(f), jpg_q);
             enc.encode_image(&on_white()).map_err(|e| e.to_string())
         }
         "bmp" => on_white().save(path).map_err(|e| e.to_string()),
+        "png" if ex.png_small => {
+            use image::ImageEncoder;
+            let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+            let enc = image::codecs::png::PngEncoder::new_with_quality(std::io::BufWriter::new(f), image::codecs::png::CompressionType::Best, image::codecs::png::FilterType::Adaptive);
+            enc.write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())
+        }
         _ => img.save(path).map_err(|e| e.to_string()),
     }
 }
@@ -635,21 +645,32 @@ impl LamhaApp {
         let bw = icon + 20.0;
         if !top_tools.is_empty() {
             let f = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 4)).stroke(Stroke::new(1.0_f32, p.border));
-            egui::TopBottomPanel::top("toolsbar").frame(f).show(ctx, |ui| self.tool_strip(ui, &top_tools, false, 1, icon));
+            egui::TopBottomPanel::top("toolsbar").frame(f).show(ctx, |ui| { if self.dialog != Dialog::None { ui.disable(); } self.tool_strip(ui, &top_tools, false, 1, icon) });
         }
         if !side_tools.is_empty() {
             let cols = if layout == 1 { 2 } else { 1 };
-            side("tools", true).exact_width(bw * cols as f32 + 2.0 * (cols as f32 - 1.0) + 14.0).resizable(false).frame(frame).show(ctx, |ui| self.tool_strip(ui, &side_tools, true, cols, icon));
+            side("tools", true).exact_width(bw * cols as f32 + 2.0 * (cols as f32 - 1.0) + 14.0).resizable(false).frame(frame).show(ctx, |ui| { if self.dialog != Dialog::None { ui.disable(); } self.tool_strip(ui, &side_tools, true, cols, icon) });
         }
         let frame2 = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(14, 10)).stroke(Stroke::new(1.0_f32, p.border));
         let props_w = (ctx.content_rect().width() * 0.24).clamp(210.0, 300.0);
         side("props", false).exact_width(props_w).resizable(false).frame(frame2).show(ctx, |ui| {
+            if self.dialog != Dialog::None { ui.disable(); } 
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| { let w = ui.available_width() - 10.0; ui.set_max_width(w); ui::column(ui, |ui| { ui.set_max_width(w); self.props_panel(ui) }); });
         });
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.canvas)).show(ctx, |ui| {
+            
             if self.docs.is_empty() { self.welcome(ui); } else { self.canvas(ui, ctx); }
         });
         self.tools_menu(ctx);
+        // while a window or message is open, the editor behind it is dimmed and takes no clicks, wheel or keys
+        if self.dialog != Dialog::None {
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::new("modal_block")).order(egui::Order::Background).fixed_pos(screen.min).constrain(false).interactable(true).show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(if self.dark { 90 } else { 60 }));
+            });
+        }
         self.dialogs(ctx);
         if let Some((t, at)) = &self.toast {
             if at.elapsed() < Duration::from_millis(3800) {
@@ -911,6 +932,7 @@ impl LamhaApp {
         let p = self.pal();
         let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 7)).stroke(Stroke::new(1.0_f32, p.border));
         egui::TopBottomPanel::top("top").frame(frame).show(ctx, |ui| {
+            if self.dialog != Dialog::None { ui.disable(); } 
             // how much fits: everything with names, icons only, or icons with the rest under a "more" button
             let width = ui.available_width();
             let compact = width < 1120.0;
@@ -1006,6 +1028,7 @@ impl LamhaApp {
         let p = self.pal();
         let frame = egui::Frame::new().fill(p.panel2).inner_margin(egui::Margin::symmetric(8, 5));
         egui::TopBottomPanel::top("tabs").frame(frame).show(ctx, |ui| {
+            if self.dialog != Dialog::None { ui.disable(); } 
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui::row(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -1033,6 +1056,7 @@ impl LamhaApp {
         let p = self.pal();
         let frame = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, p.border));
         egui::TopBottomPanel::bottom("status").frame(frame).show(ctx, |ui| {
+            if self.dialog != Dialog::None { ui.disable(); } 
             ui::row(ui, |ui| {
                 if let Some(d) = self.docs.get(self.active) {
                     ui.label(egui::RichText::new(format!("{} × {}", d.doc.w(), d.doc.h())).color(p.text2));
@@ -1639,7 +1663,7 @@ impl LamhaApp {
                     ui.add_space(6.0);
                     ui::row(ui, |ui| {
                         if ui.add_enabled(!unsaved, egui::Button::new(egui::RichText::new(tr("Update now")).color(Color32::WHITE)).fill(p.accent).min_size(vec2(110.0, 30.0))).clicked() { crate::update::install(&self.shared, r.clone()); }
-                        if ui::button(ui, tr("Later")).clicked() { *close = true; }
+                        if ui::cancel_key(ui, tr("Later")).clicked() { *close = true; }
                         if ui::button(ui, tr("Skip this version")).clicked() { let mut s = self.shared.settings.lock().unwrap(); s.skip_version = r.version.clone(); s.save(); *close = true; }
                     });
                     if ui.link(tr("See it on GitHub")).clicked() { platform::open_url(&r.page); }
@@ -1934,7 +1958,9 @@ impl LamhaApp {
     // ------------------------------------------------------------------ canvas
     fn canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let avail = ui.available_rect_before_wrap();
-        let (rect, resp) = ui.allocate_exact_size(avail.size(), Sense::click_and_drag());
+        // with a window open on top, the picture only shows: no clicks or drags reach it
+        let sense = if self.dialog != Dialog::None { Sense::hover() } else { Sense::click_and_drag() };
+        let (rect, resp) = ui.allocate_exact_size(avail.size(), sense);
         let ai = self.active;
         // fit
         {
@@ -1949,6 +1975,8 @@ impl LamhaApp {
         // zoom and scroll
         if resp.hovered() {
             let (scroll, zoom_d, ctrl, shift, hover) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.command, i.modifiers.shift, i.pointer.hover_pos()));
+            // a window is open on top: the picture does not move or zoom
+            let (scroll, zoom_d, hover) = if self.dialog != Dialog::None { (Vec2::ZERO, 1.0, None) } else { (scroll, zoom_d, hover) };
             let dv = &mut self.docs[ai];
             if zoom_d != 1.0 || (ctrl && scroll.y != 0.0) {
                 let k = if zoom_d != 1.0 { zoom_d } else { (scroll.y / 400.0).exp() };
@@ -2603,6 +2631,8 @@ impl LamhaApp {
         let dlg = std::mem::replace(&mut self.dialog, Dialog::None);
         // Esc closes any dialog (but first cancels a shortcut being typed)
         if dlg != Dialog::None && self.rec_hk.is_none() && self.esc_pass != ctx.cumulative_pass_nr() && ctx.input(|i| i.key_pressed(Key::Escape)) { close = true; }
+        // Enter presses the window's main button, unless a box or a button has the keyboard (then Enter is theirs)
+        let enter = self.dialog_enter(ctx);
         match &dlg {
             Dialog::None => {}
             Dialog::Resize => {
@@ -2616,8 +2646,8 @@ impl LamhaApp {
                     ui::para(ui, "Arrows, text and numbers stay editable.", p.text2);
                     ui.add_space(8.0);
                     ui::row(ui, |ui| {
-                        if ui::primary(ui, tr("Apply"), &p).clicked() { let (w, h) = (self.d_w, self.d_h); if let Some(d) = self.cur() { d.doc.resize_to(w, h); d.fit_pending = true; } close = true; }
-                        if ui::button(ui, tr("Cancel")).clicked() { close = true; }
+                        if ui::primary_key(ui, tr("Apply"), &p, enter, true) { let (w, h) = (self.d_w, self.d_h); if let Some(d) = self.cur() { d.doc.resize_to(w, h); d.fit_pending = true; } close = true; }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
             }
@@ -2658,8 +2688,8 @@ impl LamhaApp {
                     ui.label(egui::RichText::new(i18n::trf("New size: {} x {} px", &[&nw, &nh])).color(p.text2));
                     ui.add_space(8.0);
                     ui::row(ui, |ui| {
-                        if ui::primary(ui, tr("Apply"), &p).clicked() { let c = self.d_pad_color; if let Some(d) = self.cur() { d.doc.canvas(nw.max(1), nh.max(1), x, y, c); d.fit_pending = true; } close = true; }
-                        if ui::button(ui, tr("Cancel")).clicked() { close = true; }
+                        if ui::primary_key(ui, tr("Apply"), &p, enter, true) { let c = self.d_pad_color; if let Some(d) = self.cur() { d.doc.canvas(nw.max(1), nh.max(1), x, y, c); d.fit_pending = true; } close = true; }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
             }
@@ -2675,8 +2705,8 @@ impl LamhaApp {
                     ui::check(ui, &mut self.bd_shadow, tr("Drop shadow"));
                     ui.add_space(8.0);
                     ui::row(ui, |ui| {
-                        if ui::primary(ui, tr("Apply"), &p).clicked() { self.apply_border(); close = true; }
-                        if ui::button(ui, tr("Cancel")).clicked() { close = true; }
+                        if ui::primary_key(ui, tr("Apply"), &p, enter, true) { self.apply_border(); close = true; }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
             }
@@ -2711,8 +2741,8 @@ impl LamhaApp {
                     ui.add_space(8.0);
                     ui::row(ui, |ui| {
                         let ok = if self.wm_kind == 0 { !self.wm_text.trim().is_empty() } else { self.wm_img.is_some() };
-                        if ui.add_enabled(ok, egui::Button::new(egui::RichText::new(tr("Add")).color(Color32::WHITE)).fill(p.accent).min_size(vec2(90.0, 30.0))).clicked() { self.apply_watermark(); close = true; }
-                        if ui::button(ui, tr("Cancel")).clicked() { close = true; }
+                        if ui::primary_key(ui, tr("Add"), &p, enter, ok) { self.apply_watermark(); close = true; }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
             }
@@ -2731,8 +2761,8 @@ impl LamhaApp {
                     });
                     ui.add_space(8.0);
                     ui::row(ui, |ui| {
-                        if ui.add_enabled(!self.cp_text.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Add")).color(Color32::WHITE)).fill(p.accent).min_size(vec2(90.0, 30.0))).clicked() { self.apply_caption(); close = true; }
-                        if ui::button(ui, tr("Cancel")).clicked() { close = true; }
+                        if ui::primary_key(ui, tr("Add"), &p, enter, !self.cp_text.trim().is_empty()) { self.apply_caption(); close = true; }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
             }
@@ -2762,7 +2792,7 @@ impl LamhaApp {
                             if let Some(out) = ops::merge(&refs, self.m_dir, self.m_cols, self.m_gap, self.m_pad, self.m_bg, self.m_equal) { self.add_doc(out, "Merged", None); }
                             close = true;
                         }
-                        if ui::button(ui, tr("Cancel")).clicked() { close = true; }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
             }
@@ -2777,7 +2807,7 @@ impl LamhaApp {
                         ui.add(egui::TextEdit::singleline(&mut self.sa_dir).desired_width(280.0));
                     });
                     ui.add_space(8.0);
-                    ui::row(ui, |ui| { if ui::primary(ui, tr("Save all"), &p).clicked() { close = true; self.save_all(); } if ui::button(ui, tr("Cancel")).clicked() { close = true; } });
+                    ui::row(ui, |ui| { if ui::primary_key(ui, tr("Save all"), &p, enter, true) { close = true; self.save_all(); } if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; } });
                 }));
             }
             Dialog::AfterSave { path, count } => {
@@ -2795,7 +2825,7 @@ impl LamhaApp {
                             close = true;
                         }
                         if count == 1 || is_pdf { if ui.add(egui::Button::image_and_text(self.icon("i_image", 16.0), if is_pdf { tr("Open the file") } else { tr("Open the image") }).min_size(vec2(0.0, 30.0))).clicked() { platform::open_file(&path); close = true; } }
-                        if ui::button(ui, tr("Close")).clicked() { close = true; }
+                        if ui::cancel_key(ui, tr("Close")).clicked() { close = true; }
                     });
                     ui.add_space(4.0);
                     let mut dont = !self.shared.settings.lock().unwrap().ask_after_save;
@@ -2813,9 +2843,9 @@ impl LamhaApp {
                     ui.label(tr("This image has changes that are not saved."));
                     ui.add_space(8.0);
                     ui::row(ui, |ui| {
-                        if ui::primary(ui, tr("Save"), &p).clicked() { self.active = i; self.save(false); self.close_tab(i); close = true; }
+                        if ui::primary_key(ui, tr("Save"), &p, enter, true) { self.active = i; self.save(false); self.close_tab(i); close = true; }
                         if ui::button(ui, tr("Close without saving")).clicked() { self.close_tab(i); close = true; }
-                        if ui::button(ui, tr("Cancel")).clicked() { close = true; }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
             }
@@ -2824,9 +2854,9 @@ impl LamhaApp {
                     ui.label(tr("Some images have changes that are not saved."));
                     ui.add_space(8.0);
                     ui::row(ui, |ui| {
-                        if ui::primary(ui, tr("Save all and quit"), &p).clicked() { self.open_save_all(); self.dialog = Dialog::None; let ask = self.shared.settings.lock().unwrap().ask_after_save; self.shared.settings.lock().unwrap().ask_after_save = false; self.save_all(); self.shared.settings.lock().unwrap().ask_after_save = ask; self.shared.quit.store(true, std::sync::atomic::Ordering::SeqCst); close = true; }
+                        if ui::primary_key(ui, tr("Save all and quit"), &p, false, true) { self.open_save_all(); self.dialog = Dialog::None; let ask = self.shared.settings.lock().unwrap().ask_after_save; self.shared.settings.lock().unwrap().ask_after_save = false; self.save_all(); self.shared.settings.lock().unwrap().ask_after_save = ask; self.shared.quit.store(true, std::sync::atomic::Ordering::SeqCst); close = true; }
                         if ui::button(ui, tr("Quit without saving")).clicked() { self.shared.quit.store(true, std::sync::atomic::Ordering::SeqCst); close = true; }
-                        if ui::button(ui, tr("Cancel")).clicked() { close = true; }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
             }
@@ -2836,7 +2866,11 @@ impl LamhaApp {
         if !close && self.dialog == Dialog::None { self.dialog = dlg; }
         if close && was_settings { self.stop_rec(); }
     }
+    fn dialog_enter(&self, ctx: &egui::Context) -> bool {
+        self.rec_hk.is_none() && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()) && ctx.memory(|m| m.focused().is_none())
+    }
     fn settings_dialog(&mut self, ctx: &egui::Context, close: &mut bool) {
+        let enter = self.dialog_enter(ctx);
         let p = self.pal();
         let mut want_update = false;
         let status = self.shared.hk_status.lock().unwrap().clone();
@@ -2946,6 +2980,14 @@ impl LamhaApp {
                 });
                 ui::row(ui, |ui| { ui.label(tr("Format")); for f in ["png", "jpg", "pdf", "bmp", "webp"] { if ui.add(egui::Button::new(f.to_uppercase()).selected(self.s_edit.format == f)).clicked() { self.s_edit.format = f.to_string(); } } });
                 ui::slider(ui, tr("JPG quality"), &mut self.s_edit.jpg_quality, 40..=100);
+                // smaller files
+                ui::section(ui, tr("File size"), &p);
+                let mut pdf_jpeg = self.s_edit.pdf_quality > 0;
+                if ui::check(ui, &mut pdf_jpeg, tr("Smaller PDF files (pictures stored as JPEG)")) { self.s_edit.pdf_quality = if pdf_jpeg { 80 } else { 0 }; }
+                if self.s_edit.pdf_quality > 0 { ui::slider(ui, tr("PDF picture quality"), &mut self.s_edit.pdf_quality, 30..=100); }
+                ui.label(tr("Shrink large pictures when saving (longest side)"));
+                ui::seg(ui, &mut self.s_edit.max_side, &[(0u32, tr("Keep size")), (3840, "3840"), (2560, "2560"), (1920, "1920"), (1280, "1280")]);
+                ui::check(ui, &mut self.s_edit.png_small, tr("Pack PNG files tighter (same quality, a little slower)"));
                 ui::check(ui, &mut self.s_edit.ask_after_save, tr("Ask what to do after saving"));
 
                 }
@@ -2997,7 +3039,7 @@ impl LamhaApp {
             }));
             ui.separator();
             ui::row(ui, |ui| {
-                if ui::primary(ui, tr("Save"), &p).clicked() {
+                if ui::primary_key(ui, tr("Save"), &p, enter, true) {
                     self.stop_rec();
                     let mut new = self.s_edit.clone();
                     new.use_print_screen = new.prtsc != "none";
@@ -3010,7 +3052,7 @@ impl LamhaApp {
                     platform::update_hotkeys();
                     *close = true;
                 }
-                if ui::button(ui, tr("Cancel")).clicked() { *close = true; }
+                if ui::cancel_key(ui, tr("Cancel")).clicked() { *close = true; }
                 ui.label(egui::RichText::new(format!("Lamha {}", crate::update::VERSION_LABEL)).size(12.0).color(p.text2));
             });
         });
@@ -3209,6 +3251,7 @@ impl LamhaApp {
         let list = self.print_list();
         let mut s = self.print_last.clone();
         let mut do_print = false;
+        let enter = self.dialog_enter(ctx);
         let mut do_pdf = false;
         let mut settings_window = false;
         let screen = ctx.content_rect();
@@ -3248,48 +3291,55 @@ impl LamhaApp {
                             }
                         }
                         ui::section(ui, tr("Paper"), &p);
-                        ui::row(ui, |ui| {
+                        ui::row_wrapped(ui, |ui| {
                             egui::ComboBox::from_id_salt("paper").selected_text(PAPERS[s.paper].0).width(110.0).show_ui(ui, |ui| { for (i, pp) in PAPERS.iter().enumerate() { ui.selectable_value(&mut s.paper, i, pp.0); } });
                             ui::seg(ui, &mut s.landscape, &[(false, tr("Portrait")), (true, tr("Landscape"))]);
                         });
-                        ui::row(ui, |ui| {
-                            ui.label(tr("Copies"));
-                            ui.add(egui::DragValue::new(&mut s.copies).range(1..=99));
-                            ui.add_space(12.0);
-                            ui.label(tr("Margin (mm)"));
-                            ui.add(egui::DragValue::new(&mut s.margin_mm).range(0.0..=40.0).speed(0.5));
+                        ui::row_wrapped(ui, |ui| {
+                            ui.label(tr("Copies")); ui::stepper(ui, &mut s.copies, 1..=99, 1);
+                            ui.add_space(10.0);
+                            ui.label(tr("Margin (mm)")); ui::stepper(ui, &mut s.margin_mm, 0.0..=40.0, 1.0);
                         });
                         let poster = s.size == SizeMode::Poster;
                         if !poster {
-                        ui::section(ui, tr("Images on each page"), &p);
-                        ui::seg(ui, &mut s.per_page, &[(1u32, "1"), (2, "2"), (3, "3"), (4, "4"), (6, "6"), (8, "8"), (9, "9")]);
-                        if matches!(s.per_page, 2 | 3) { ui::seg(ui, &mut s.side_by_side, &[(true, tr("Side by side")), (false, tr("One under another"))]); }
-                        if s.per_page > 1 {
-                            ui::row(ui, |ui| { ui.label(tr("Space between (mm)")); ui.add(egui::DragValue::new(&mut s.gap_mm).range(0.0..=30.0).speed(0.5)); });
-                        }
-                        }
-                        ui::section(ui, tr("Image size"), &p);
-                        ui::seg(ui, &mut s.size, &[(SizeMode::Fit, tr("Fit")), (SizeMode::Fill, tr("Fill (cut edges)")), (SizeMode::HalfPage, tr("Half page")), (SizeMode::QuarterPage, tr("Quarter page")), (SizeMode::Actual, tr("Actual size")), (SizeMode::Custom, tr("Custom")), (SizeMode::Poster, tr("Poster on several pages"))]);
-                        if s.size == SizeMode::Poster {
-                            ui::row(ui, |ui| {
-                                ui.label(tr("Pages across")); ui.add(egui::DragValue::new(&mut s.poster_cols).range(1..=10));
-                                ui.label(tr("Pages down")); ui.add(egui::DragValue::new(&mut s.poster_rows).range(1..=10));
+                            ui::section(ui, tr("Layout"), &p);
+                            ui::row_wrapped(ui, |ui| {
+                                ui.label(tr("Images on each page")); ui::stepper(ui, &mut s.per_page, 1..=30, 1);
                             });
-                            ui::row(ui, |ui| { ui.label(tr("Overlap for gluing (mm)")); ui.add(egui::DragValue::new(&mut s.poster_overlap_mm).range(0.0..=30.0).speed(0.5)); });
-                        }
-                        if s.size == SizeMode::Custom {
-                            ui::row(ui, |ui| {
-                                ui.label(tr("Width (cm)")); ui.add(egui::DragValue::new(&mut s.custom_w_cm).range(1.0..=100.0).speed(0.1));
-                                ui.label(tr("Height (cm)")); ui.add(egui::DragValue::new(&mut s.custom_h_cm).range(1.0..=100.0).speed(0.1));
+                            ui::row_wrapped(ui, |ui| {
+                                ui.label(tr("Copies of each image")); ui::stepper(ui, &mut s.repeat, 1..=30, 1);
                             });
+                            if s.per_page > 1 || s.repeat > 1 {
+                                ui::seg(ui, &mut s.arrange, &[(0u8, tr("Best fit")), (1, tr("Side by side")), (2, tr("One under another"))]);
+                                ui::row_wrapped(ui, |ui| { ui.label(tr("Space between (mm)")); ui::stepper(ui, &mut s.gap_mm, 0.0..=30.0, 1.0); });
+                            }
                         }
-                        ui::section(ui, tr("More"), &p);
-                        ui::check(ui, &mut s.captions, tr("File name under each image"));
-                        ui::check(ui, &mut s.cut_lines, tr("Cutting lines around each image"));
-                        ui::check(ui, &mut s.gray, tr("Black and white"));
-                        ui::check(ui, &mut s.header_footer, tr("File name and date at the top, page number at the bottom"));
-                        ui.label(tr("Sides of the paper"));
-                        ui::seg(ui, &mut s.duplex, &[(0u8, tr("One side")), (1, tr("Both sides, long edge")), (2, tr("Both sides, short edge"))]);
+                        // the longer choices fold away, with the current one in the title
+                        let size_name = match s.size { SizeMode::Fit => tr("Fit"), SizeMode::Fill => tr("Fill (cut edges)"), SizeMode::HalfPage => tr("Half page"), SizeMode::QuarterPage => tr("Quarter page"), SizeMode::Actual => tr("Actual size"), SizeMode::Custom => tr("Custom"), SizeMode::Poster => tr("Poster on several pages") };
+                        egui::CollapsingHeader::new(egui::RichText::new(format!("{}: {}", tr("Image size"), size_name)).strong()).id_salt("pr_size").default_open(false).show(ui, |ui| {
+                            ui::seg(ui, &mut s.size, &[(SizeMode::Fit, tr("Fit")), (SizeMode::Fill, tr("Fill (cut edges)")), (SizeMode::HalfPage, tr("Half page")), (SizeMode::QuarterPage, tr("Quarter page")), (SizeMode::Actual, tr("Actual size")), (SizeMode::Custom, tr("Custom")), (SizeMode::Poster, tr("Poster on several pages"))]);
+                            if s.size == SizeMode::Poster {
+                                ui::row_wrapped(ui, |ui| { ui.label(tr("Pages across")); ui::stepper(ui, &mut s.poster_cols, 1..=10, 1); });
+                                ui::row_wrapped(ui, |ui| { ui.label(tr("Pages down")); ui::stepper(ui, &mut s.poster_rows, 1..=10, 1); });
+                                ui::row_wrapped(ui, |ui| { ui.label(tr("Overlap for gluing (mm)")); ui::stepper(ui, &mut s.poster_overlap_mm, 0.0..=30.0, 1.0); });
+                            }
+                            if s.size == SizeMode::Custom {
+                                ui::row_wrapped(ui, |ui| { ui.label(tr("Width (cm)")); ui::stepper(ui, &mut s.custom_w_cm, 1.0..=100.0, 0.5); });
+                                ui::row_wrapped(ui, |ui| { ui.label(tr("Height (cm)")); ui::stepper(ui, &mut s.custom_h_cm, 1.0..=100.0, 0.5); });
+                            }
+                        });
+                        let sides_name = match s.duplex { 1 => tr("Both sides, long edge"), 2 => tr("Both sides, short edge"), _ => tr("One side") };
+                        egui::CollapsingHeader::new(egui::RichText::new(format!("{}: {}", tr("Sides of the paper"), sides_name)).strong()).id_salt("pr_sides").default_open(false).show(ui, |ui| {
+                            ui::seg(ui, &mut s.duplex, &[(0u8, tr("One side")), (1, tr("Both sides, long edge")), (2, tr("Both sides, short edge"))]);
+                        });
+                        egui::CollapsingHeader::new(egui::RichText::new(tr("More")).strong()).id_salt("pr_more").default_open(false).show(ui, |ui| {
+                            ui::check(ui, &mut s.captions, tr("File name under each image"));
+                            ui::check(ui, &mut s.cut_lines, tr("Cutting lines around each image"));
+                            ui::check(ui, &mut s.gray, tr("Black and white"));
+                            ui::check(ui, &mut s.header_footer, tr("File name and date at the top, page number at the bottom"));
+                            ui.label(tr("Save as PDF: sharpness"));
+                            ui::seg(ui, &mut s.pdf_dpi, &[(100u32, tr("Small file")), (150, tr("Medium")), (200, tr("Sharp")), (300, tr("Print quality"))]);
+                        });
                     }));
                 });
                 ui.separator();
@@ -3341,9 +3391,9 @@ impl LamhaApp {
             ui.add_space(6.0);
             ui::row(ui, |ui| {
                 let can = !list.is_empty() && !self.print.as_ref().map(|p| p.printers.is_empty()).unwrap_or(true);
-                if ui.add_enabled(can, egui::Button::new(egui::RichText::new(tr("Print")).color(Color32::WHITE)).fill(p.accent).min_size(vec2(110.0, 30.0))).clicked() { do_print = true; }
+                if ui::primary_key(ui, tr("Print"), &p, enter, can) { do_print = true; }
                 if ui.add_enabled(!list.is_empty(), egui::Button::image_and_text(self.icon("i_saveas", 16.0), tr("Save as PDF")).min_size(vec2(0.0, 30.0))).on_hover_text(tr("The same pages, as a PDF file")).clicked() { do_pdf = true; }
-                if ui::button(ui, tr("Cancel")).clicked() { *close = true; }
+                if ui::cancel_key(ui, tr("Cancel")).clicked() { *close = true; }
             });
         });
         if s != self.print_last { self.print_last = s.clone(); }
@@ -3366,6 +3416,7 @@ impl LamhaApp {
                 let imgs: Vec<(RgbaImage, String)> = list.iter().map(|&i| { let d = &mut self.docs[i]; (d.doc.flatten(), d.doc.name.clone()) }).collect();
                 let sh = self.shared.clone();
                 let s2 = s.clone();
+                let pdf_q = self.shared.settings.lock().unwrap().pdf_quality;
                 std::thread::spawn(move || {
                     let refs: Vec<(&RgbaImage, String)> = imgs.iter().map(|(i, n)| (i, n.clone())).collect();
                     let sizes: Vec<(u32, u32)> = imgs.iter().map(|(i, _)| i.dimensions()).collect();
@@ -3374,9 +3425,9 @@ impl LamhaApp {
                     let date = platform::stamp()[..10].to_string();
                     let (pw, ph) = s2.page_mm();
                     let total = pages.len();
-                    let drawn: Vec<RgbaImage> = pages.iter().enumerate().map(|(i, pg)| crate::print::render_page(&s2, pg, &refs, 200.0, i + 1, total, &title, &date)).collect();
+                    let drawn: Vec<RgbaImage> = pages.iter().enumerate().map(|(i, pg)| crate::print::render_page(&s2, pg, &refs, s2.pdf_dpi.clamp(72, 600) as f32, i + 1, total, &title, &date)).collect();
                     let sized: Vec<(&RgbaImage, f32, f32)> = drawn.iter().map(|d| (d, pw / 25.4 * 72.0, ph / 25.4 * 72.0)).collect();
-                    match crate::pdf::write_pdf_sized(&path, &sized) {
+                    match crate::pdf::write_pdf_sized_q(&path, &sized, pdf_q) {
                         Ok(()) => { crate::config::recent_add(&path); sh.toast(i18n::trf("Saved {} pages as PDF", &[&total])); platform::reveal_file(&path); }
                         Err(e) => sh.toast(i18n::trf("Could not save: {}", &[&e])),
                     }

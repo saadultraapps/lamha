@@ -616,6 +616,23 @@ mod bench {
     use super::*;
     use crate::obj::*;
     use eframe::egui::{pos2, Rect};
+    /// cargo test --release big_image_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn big_image_cost() {
+        for (w, h) in [(3840u32, 2160u32), (8000, 6000), (1920, 30000)] {
+            let base = tiny_skia::Pixmap::new(w, h).unwrap();
+            let objs: Vec<Obj> = (0..10).map(|i| Obj { id: i, kind: Kind::Shape { rect: Rect::from_min_size(pos2(100.0 + i as f32 * 150.0, 300.0), eframe::egui::vec2(120.0, 100.0)), shape: ShapeKind::Rect, fill: None }, color: Rgba::RED, width: 6.0, dashed: false, shadow: true, opacity: 1.0, rot: 0.0 }).collect();
+            let t = std::time::Instant::now();
+            let pm = compose(&base, &objs, &RenderOpts { hide: None, base_override: None });
+            let c = t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            let v = pm.data().to_vec(); let mut tiles = 0usize;
+            let tile = 4096u32; let mut ty = 0; while ty < h { let th = tile.min(h - ty); let mut tx = 0; while tx < w { let tw = tile.min(w - tx); let mut buf = Vec::with_capacity((tw * th * 4) as usize); for y in ty..ty + th { let s0 = ((y * w + tx) * 4) as usize; buf.extend_from_slice(&v[s0..s0 + (tw * 4) as usize]); } tiles += buf.len(); tx += tw; } ty += th; }
+            let cp = t.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("{}x{} ({} MB): compose {:.0} ms, copies for upload {:.0} ms ({})", w, h, w as u64 * h as u64 * 4 / 1_000_000, c, cp, tiles);
+        }
+    }
     /// cargo test --release drag_cost -- --ignored --nocapture
     #[test]
     #[ignore]
