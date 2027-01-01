@@ -130,6 +130,8 @@ SectionEnd
 Section "Uninstall"
   nsExec::Exec 'taskkill /F /IM Lamha.exe'
   Sleep 600
+  Delete "$INSTDIR\Lamha.old.exe"
+  Delete "$INSTDIR\Lamha.new.exe"
   SetShellVarContext all
   Delete "$SMPROGRAMS\Lamha - لمحة.lnk"
   Delete "$DESKTOP\Lamha - لمحة.lnk"

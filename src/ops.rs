@@ -23,27 +23,88 @@ pub fn resize(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     imageops::resize(img, w.max(1), h.max(1), filter)
 }
 
-/// Remove up to 3 colours inside `region` (None = whole image). `tol` 0..100, `soft` 0..100 edge softness.
+/// Remove up to 16 colours inside `region` (None = whole image). `tol` 0..100, `soft` 0..100 edge softness.
 pub fn remove_colors(img: &RgbaImage, region: Option<Rect>, colors: &[Rgba], tol: f32, soft: f32) -> RgbaImage {
     let mut out = img.clone();
     if colors.is_empty() { return out; }
     let (w, h) = (img.width() as i32, img.height() as i32);
     let r = region.unwrap_or(Rect::from_min_max(pos2(0.0, 0.0), pos2(w as f32, h as f32)));
-    let x0 = (r.min.x.floor() as i32).clamp(0, w); let x1 = (r.max.x.ceil() as i32).clamp(0, w);
-    let y0 = (r.min.y.floor() as i32).clamp(0, h); let y1 = (r.max.y.ceil() as i32).clamp(0, h);
+    let x0 = (r.min.x.floor() as i32).clamp(0, w) as usize; let x1 = (r.max.x.ceil() as i32).clamp(0, w) as usize;
+    let y0 = (r.min.y.floor() as i32).clamp(0, h) as usize; let y1 = (r.max.y.ceil() as i32).clamp(0, h) as usize;
+    if x1 <= x0 || y1 <= y0 { return out; }
+    // compare squared distances: no square root for each pixel and colour
     let t = tol / 100.0 * 441.7; let s = soft / 100.0 * 160.0;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let p = out.get_pixel_mut(x as u32, y as u32);
-            let mut best = f32::MAX;
-            for c in colors {
-                let d = ((p[0] as f32 - c.0[0] as f32).powi(2) + (p[1] as f32 - c.0[1] as f32).powi(2) + (p[2] as f32 - c.0[2] as f32).powi(2)).sqrt();
-                best = best.min(d);
-            }
-            if best <= t { p[3] = 0; }
-            else if s > 0.0 && best < t + s { p[3] = (p[3] as f32 * ((best - t) / s)).round() as u8; }
+    let (t2, ts2) = (t * t, (t + s) * (t + s));
+    let cs: Vec<[f32; 3]> = colors.iter().map(|c| [c.0[0] as f32, c.0[1] as f32, c.0[2] as f32]).collect();
+    let stride = w as usize * 4;
+    let rows = &mut out.as_mut()[y0 * stride..y1 * stride];
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
+    let per = (y1 - y0).div_ceil(threads).max(1);
+    std::thread::scope(|sc| {
+        for chunk in rows.chunks_mut(per * stride) {
+            let cs = &cs;
+            sc.spawn(move || {
+                for row in chunk.chunks_mut(stride) {
+                    for p in row[x0 * 4..x1 * 4].chunks_exact_mut(4) {
+                        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                        let mut best = f32::MAX;
+                        for c in cs { let d = (r - c[0]) * (r - c[0]) + (g - c[1]) * (g - c[1]) + (b - c[2]) * (b - c[2]); if d < best { best = d; } }
+                        if best <= t2 { p[3] = 0; }
+                        else if s > 0.0 && best < ts2 { p[3] = (p[3] as f32 * ((best.sqrt() - t) / s)).round() as u8; }
+                    }
+                }
+            });
         }
-    }
+    });
+    out
+}
+
+/// Ways to change the colours of a whole picture
+pub const COLOR_MODES: &[(&str, &str)] = &[
+    ("gray", "Grayscale"), ("bw", "Black and white"), ("sepia", "Sepia"), ("invert", "Negative (invert)"),
+    ("warm", "Warm"), ("cool", "Cool"), ("vivid", "More colourful"), ("muted", "Less colourful"),
+    ("bright", "Brighter"), ("dark", "Darker"), ("contrast", "More contrast"), ("posterize", "Fewer colours (poster)"),
+];
+/// Change the colours of `img`. `amount` 0..100 mixes the new look with the old (100 = full);
+/// for "bw" it is the split point between black and white instead.
+pub fn color_mode(img: &RgbaImage, mode: &str, amount: f32) -> RgbaImage {
+    let mut out = img.clone();
+    let k = (amount / 100.0).clamp(0.0, 1.0);
+    let lum = |r: f32, g: f32, b: f32| 0.299 * r + 0.587 * g + 0.114 * b;
+    let f: Box<dyn Fn(f32, f32, f32) -> [f32; 3] + Sync> = match mode {
+        "gray" => Box::new(move |r, g, b| { let l = lum(r, g, b); [l, l, l] }),
+        "bw" => { let cut = 255.0 * k; Box::new(move |r, g, b| { let v = if lum(r, g, b) >= cut { 255.0 } else { 0.0 }; [v, v, v] }) }
+        "sepia" => Box::new(|r, g, b| [0.393 * r + 0.769 * g + 0.189 * b, 0.349 * r + 0.686 * g + 0.168 * b, 0.272 * r + 0.534 * g + 0.131 * b]),
+        "invert" => Box::new(|r, g, b| [255.0 - r, 255.0 - g, 255.0 - b]),
+        "warm" => Box::new(|r, g, b| [r * 1.12 + 8.0, g * 1.03, b * 0.85]),
+        "cool" => Box::new(|r, g, b| [r * 0.87, g * 1.0, b * 1.14 + 8.0]),
+        "vivid" => Box::new(move |r, g, b| { let l = lum(r, g, b); [l + (r - l) * 1.6, l + (g - l) * 1.6, l + (b - l) * 1.6] }),
+        "muted" => Box::new(move |r, g, b| { let l = lum(r, g, b); [l + (r - l) * 0.45, l + (g - l) * 0.45, l + (b - l) * 0.45] }),
+        "bright" => Box::new(|r, g, b| [r * 1.25 + 12.0, g * 1.25 + 12.0, b * 1.25 + 12.0]),
+        "dark" => Box::new(|r, g, b| [r * 0.75, g * 0.75, b * 0.75]),
+        "contrast" => Box::new(|r, g, b| [(r - 128.0) * 1.4 + 128.0, (g - 128.0) * 1.4 + 128.0, (b - 128.0) * 1.4 + 128.0]),
+        "posterize" => Box::new(|r, g, b| { let q = |v: f32| ((v / 255.0 * 3.0).round() / 3.0) * 255.0; [q(r), q(g), q(b)] }),
+        _ => return out,
+    };
+    // black and white is all or nothing: the amount sets where the split is
+    let mix = if mode == "bw" { 1.0 } else { k };
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
+    let data = out.as_mut();
+    let per = (data.len() / 4).div_ceil(threads).max(1) * 4;
+    std::thread::scope(|sc| {
+        for chunk in data.chunks_mut(per) {
+            let f = &f;
+            sc.spawn(move || {
+                for p in chunk.chunks_exact_mut(4) {
+                    let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                    let n = f(r, g, b);
+                    p[0] = (r + (n[0] - r) * mix).round().clamp(0.0, 255.0) as u8;
+                    p[1] = (g + (n[1] - g) * mix).round().clamp(0.0, 255.0) as u8;
+                    p[2] = (b + (n[2] - b) * mix).round().clamp(0.0, 255.0) as u8;
+                }
+            });
+        }
+    });
     out
 }
 
@@ -563,6 +624,17 @@ pub fn stitch(frames: &[RgbaImage]) -> Option<RgbaImage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn color_modes_work() {
+        let mut img = image::RgbaImage::new(4, 1);
+        img.put_pixel(0, 0, image::Rgba([255, 0, 0, 255])); img.put_pixel(1, 0, image::Rgba([20, 20, 20, 255])); img.put_pixel(2, 0, image::Rgba([240, 240, 240, 128])); img.put_pixel(3, 0, image::Rgba([0, 0, 255, 255]));
+        let g = super::color_mode(&img, "gray", 100.0); let p = g.get_pixel(0, 0).0; assert!(p[0] == p[1] && p[1] == p[2]);
+        let bw = super::color_mode(&img, "bw", 50.0); assert_eq!(bw.get_pixel(1, 0).0, [0, 0, 0, 255]); assert_eq!(bw.get_pixel(2, 0).0, [255, 255, 255, 128]);
+        let inv = super::color_mode(&img, "invert", 100.0); assert_eq!(inv.get_pixel(0, 0).0, [0, 255, 255, 255]);
+        let half = super::color_mode(&img, "invert", 50.0); assert_eq!(half.get_pixel(0, 0).0[0], 128);
+        let cols: Vec<crate::obj::Rgba> = (0..16).map(|i| crate::obj::Rgba([i * 10, 0, 0, 255])).collect();
+        let rm = super::remove_colors(&img, None, &cols, 10.0, 0.0); assert_eq!(rm.get_pixel(1, 0).0[3], 0); assert_eq!(rm.get_pixel(3, 0).0[3], 255);
+    }
     use super::*;
     fn tall() -> RgbaImage {
         let mut img = RgbaImage::new(300, 3000);

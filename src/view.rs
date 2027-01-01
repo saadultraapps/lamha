@@ -43,11 +43,20 @@ fn to_int(r: Rect, w: u32, h: u32) -> Option<IntRect> {
 }
 
 /// Compare what was drawn with what should be drawn now
-pub fn plan(d: Option<&Drawn>, doc: usize, base: &Arc<Pixmap>, objs: &[Obj]) -> Plan {
+pub fn plan(d: Option<&Drawn>, doc: usize, base: &Arc<Pixmap>, base_edit: Option<(usize, usize, IntRect)>, objs: &[Obj]) -> Plan {
     let Some(d) = d else { return Plan::Full };
-    if d.doc != doc || !Arc::ptr_eq(&d.base, base) { return Plan::Full; }
+    if d.doc != doc { return Plan::Full; }
     let (w, h) = (d.pm.width(), d.pm.height());
     let mut area = Rect::NOTHING;
+    if !Arc::ptr_eq(&d.base, base) {
+        // the image changed: only one area of it, from the very picture drawn last time?
+        match base_edit {
+            Some((before, after, r)) if before == Arc::as_ptr(&d.base) as usize && after == Arc::as_ptr(base) as usize && base.width() == w && base.height() == h => {
+                area = Rect::from_min_size(pos2(r.x() as f32, r.y() as f32), Vec2::new(r.width() as f32, r.height() as f32));
+            }
+            _ => return Plan::Full,
+        }
+    }
     let mut changed = |o: &Obj| -> bool {
         // a spotlight darkens all the rest: any change to it redraws everything
         if matches!(o.kind, Kind::Spotlight { .. }) { return true; }
@@ -92,7 +101,8 @@ pub fn full(doc: usize, base: Arc<Pixmap>, objs: Vec<Obj>) -> Drawn {
 }
 
 /// Draw one area again: the image there, then every item that reaches into it
-pub fn area(d: &mut Drawn, objs: &[Obj], r: IntRect) {
+pub fn area(d: &mut Drawn, base: &Arc<Pixmap>, objs: &[Obj], r: IntRect) {
+    d.base = base.clone();
     let (w, h) = (d.pm.width() as f32, d.pm.height() as f32);
     let Some(mut sub) = Pixmap::new(r.width(), r.height()) else { return };
     let rr = Rect::from_min_size(pos2(r.x() as f32, r.y() as f32), Vec2::new(r.width() as f32, r.height() as f32));
@@ -179,13 +189,21 @@ mod tests {
         let mut d = full(0, base.clone(), a.clone());
         // move the second item: only its old and new places are drawn again
         let mut b = a.clone(); b[1].translate(Vec2::new(150.0, 40.0)); b.push(rect_obj(3, 900.0));
-        match plan(Some(&d), 0, &base, &b) { Plan::Area(r) => area(&mut d, &b, r), _ => panic!("expected an area") }
+        match plan(Some(&d), 0, &base, None, &b) { Plan::Area(r) => area(&mut d, &base, &b, r), _ => panic!("expected an area") }
         let whole = full(0, base.clone(), b.clone());
         assert_eq!(d.pm.data(), whole.pm.data());
         // nothing changed: nothing to do
-        assert!(matches!(plan(Some(&d), 0, &base, &b), Plan::Nothing));
+        assert!(matches!(plan(Some(&d), 0, &base, None, &b), Plan::Nothing));
         // another picture: everything
-        assert!(matches!(plan(Some(&d), 1, &base, &b), Plan::Full));
+        assert!(matches!(plan(Some(&d), 1, &base, None, &b), Plan::Full));
+        // the image changed in one area only: that area
+        let mut pm2 = (*base).clone();
+        let r = IntRect::from_xywh(50, 50, 100, 80).unwrap();
+        pm2.fill_rect(tiny_skia::Rect::from_xywh(50.0, 50.0, 100.0, 80.0).unwrap(), &tiny_skia::Paint::default(), Transform::identity(), None);
+        let base2 = Arc::new(pm2);
+        let edit = Some((Arc::as_ptr(&base) as usize, Arc::as_ptr(&base2) as usize, r));
+        match plan(Some(&d), 0, &base2, edit, &b) { Plan::Area(a) => area(&mut d, &base2, &b, a), _ => panic!("expected an area") }
+        assert_eq!(d.pm.data(), full(0, base2.clone(), b.clone()).pm.data());
     }
     #[test]
     fn shrink_halves() {

@@ -67,7 +67,7 @@ enum Drag {
 struct ColorRm { region: Option<Rect>, colors: Vec<Rgba>, tol: f32, soft: f32, key: u64, preview: Option<Arc<Pixmap>>, active: bool }
 
 #[derive(PartialEq)]
-enum Dialog { None, Update, Print, Help, Resize, Canvas, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
+enum Dialog { None, Update, Print, Help, Resize, Canvas, Colors, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
 
 pub struct LamhaApp {
     shared: Arc<Shared>,
@@ -93,7 +93,16 @@ pub struct LamhaApp {
     tiles_dirty: bool,
     /// while one object is dragged: (object, document change when the drag began) and its own small texture
     live: Option<(u64, u64)>,
-    live_tex: Option<(TextureHandle, Rect)>,
+    /// the moving object's own picture: texture, where it goes, how far it had been moved when it was drawn, whole (not cut at the image edge)
+    live_tex: Option<(TextureHandle, Rect, Vec2, bool)>,
+    /// how far the moving object was dragged since it started moving
+    live_shift: Vec2,
+    /// the first file tab shown when not all fit
+    tab_first: usize,
+    /// about how big the picture would be saved: (what it was worked out for, bytes), the one being worked out, and when the picture last changed
+    size_est: Option<(SizeKey, u64)>,
+    size_job: Option<(SizeKey, std::sync::mpsc::Receiver<Option<u64>>)>,
+    size_seen: (SizeKey, Instant),
     print: Option<PrintUi>,
     help_topic: usize,
     /// the Esc that opened a dialog must not also close it in the same frame
@@ -111,6 +120,8 @@ pub struct LamhaApp {
     ctrl_down: bool,
     quad: Option<[Pos2; 4]>,
     crm: ColorRm,
+    /// the colours window: which look, how strong, and its preview (key, picture)
+    cm_mode: usize, cm_amount: f32, cm_preview: Option<(u64, Arc<Pixmap>)>,
     dialog: Dialog,
     toast: Option<(String, Instant)>,
     icons: HashMap<String, TextureHandle>,
@@ -121,7 +132,7 @@ pub struct LamhaApp {
     dark: bool,
     // dialog fields
     d_w: u32, d_h: u32, d_keep: bool, d_pct: f32,
-    d_pad: [u32; 4], d_pad_each: bool, d_pad_color: Option<Rgba>, cv_mode: u8, cv_w: u32, cv_h: u32, cv_anchor: u8,
+    d_pad: [u32; 4], d_pad_each: bool, d_pad_color: Option<Rgba>, cv_mode: u8, cv_w: u32, cv_h: u32, cv_anchor: u8, cv_unit: u8, cv_dpi: f32,
     bd_w: f32, bd_color: Rgba, bd_radius: f32, bd_shadow: bool,
     wm_kind: u8, wm_text: String, wm_size: f32, wm_color: Rgba, wm_opacity: f32, wm_pos: u8, wm_angle: f32, wm_img: Option<Arc<RgbaImage>>,
     cp_text: String, cp_below: bool, cp_size: f32, cp_color: Rgba, cp_bg: Rgba, cp_align: u8,
@@ -166,10 +177,10 @@ impl LamhaApp {
                 stamp_shape: StampShape::Circle, stamp_style: StampStyle::Solid, fmt: NumFmt::Digits, stamp_size: 44.0,
                 blur: 10.0, pixel: 12.0, spot_dim: 0.6, spot_ellipse: false, hl_color: Rgba([255, 235, 59, 255]), hl_width: 22.0, pen_width: 5.0,
             },
-            sel: None, drag: None, editing: None, next_id: 1, tiles: Vec::new(), tex_key: (usize::MAX, 0, 0), drawn: None, view_k: 0, tile_px: Vec::new(), job: None, tiles_dirty: false, live: None, live_tex: None, print: None, print_last: Default::default(), help_topic: 0, help_find: String::new(), esc_pass: u64::MAX,
-            crop: None, crop_obj: None, area: None, area_clear: false, rot_deg: 0.0, rot_crop: false, canv: None, ctrl_down: false, quad: None, crm: ColorRm { tol: 12.0, soft: 8.0, ..Default::default() }, dialog: Dialog::None, toast: None,
+            sel: None, drag: None, editing: None, next_id: 1, tiles: Vec::new(), tex_key: (usize::MAX, 0, 0), drawn: None, view_k: 0, tile_px: Vec::new(), job: None, tiles_dirty: false, live: None, live_tex: None, live_shift: Vec2::ZERO, tab_first: 0, size_est: None, size_job: None, size_seen: (SizeKey::default(), Instant::now()), print: None, print_last: Default::default(), help_topic: 0, help_find: String::new(), esc_pass: u64::MAX,
+            crop: None, crop_obj: None, area: None, area_clear: false, rot_deg: 0.0, rot_crop: false, canv: None, ctrl_down: false, quad: None, crm: ColorRm { tol: 12.0, soft: 8.0, ..Default::default() }, cm_mode: 0, cm_amount: 100.0, cm_preview: None, dialog: Dialog::None, toast: None,
             icons: HashMap::new(), clipboard: arboard::Clipboard::new().ok(), last_style_ckpt: None, space_pan: false, hover_doc: None, dark: false,
-            d_w: 0, d_h: 0, d_keep: true, d_pct: 100.0, d_pad: [40; 4], d_pad_each: false, d_pad_color: Some(Rgba::WHITE), cv_mode: 0, cv_w: 0, cv_h: 0, cv_anchor: 4,
+            d_w: 0, d_h: 0, d_keep: true, d_pct: 100.0, d_pad: [40; 4], d_pad_each: false, d_pad_color: Some(Rgba::WHITE), cv_mode: 0, cv_w: 0, cv_h: 0, cv_anchor: 4, cv_unit: 0, cv_dpi: 96.0,
             bd_w: 12.0, bd_color: Rgba::WHITE, bd_radius: 0.0, bd_shadow: false,
             wm_kind: 0, wm_text: String::new(), wm_size: 5.0, wm_color: Rgba::WHITE, wm_opacity: 0.45, wm_pos: 4, wm_angle: -30.0, wm_img: None,
             cp_text: String::new(), cp_below: true, cp_size: 4.0, cp_color: Rgba([30, 30, 34, 255]), cp_bg: Rgba::WHITE, cp_align: 1,
@@ -677,7 +688,8 @@ impl LamhaApp {
             egui::Area::new(egui::Id::new("modal_block")).order(egui::Order::Background).fixed_pos(screen.min).constrain(false).interactable(true).show(ctx, |ui| {
                 ui.set_clip_rect(screen);
                 let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(if self.dark { 90 } else { 60 }));
+                // the colours window shows its preview on the image itself, so the image stays bright
+                if self.dialog != Dialog::Colors { ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(if self.dark { 90 } else { 60 })); }
             });
         }
         self.dialogs(ctx);
@@ -905,6 +917,7 @@ impl LamhaApp {
             let item = |s: &Self, ui: &mut egui::Ui, icon: &str, t: &str| ui.add(egui::Button::image_and_text(s.icon(&format!("i_{}", icon), 16.0), t).frame_when_inactive(false).min_size(vec2(200.0, 28.0)));
             if item(self, ui, "resize", tr("Resize")).clicked() { self.open_resize(); ui.close(); }
             if item(self, ui, "canvas", tr("Canvas size")).clicked() { self.set_tool(Tool::Canvas); ui.close(); }
+            if item(self, ui, "image", tr("Colours (black and white, grey...)")).clicked() { self.open_colors(); ui.close(); }
             if item(self, ui, "border", tr("Border")).clicked() { self.dialog = Dialog::Border; ui.close(); }
             if item(self, ui, "watermark", tr("Watermark")).clicked() { self.dialog = Dialog::Watermark; ui.close(); }
             if item(self, ui, "caption", tr("Caption")).clicked() { self.dialog = Dialog::Caption; ui.close(); }
@@ -1037,29 +1050,96 @@ impl LamhaApp {
         let p = self.pal();
         let frame = egui::Frame::new().fill(p.panel2).inner_margin(egui::Margin::symmetric(8, 5));
         egui::TopBottomPanel::top("tabs").frame(frame).show(ctx, |ui| {
-            if self.dialog != Dialog::None { ui.disable(); } 
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                ui::row(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let mut close = None; let mut switch = None;
-                    for (i, d) in self.docs.iter().enumerate() {
-                        let active = i == self.active;
-                        let label = format!("{}{}", i18n::vis(&d.doc.name), if d.doc.dirty { " •" } else { "" });
-                        let fill = if active { if self.dark { Color32::from_rgb(56, 60, 67) } else { Color32::WHITE } } else { Color32::TRANSPARENT };
-                        egui::Frame::new().fill(fill).corner_radius(6).inner_margin(egui::Margin { left: 10, right: 4, top: 2, bottom: 2 }).stroke(if active { Stroke::new(1.0_f32, p.border) } else { Stroke::NONE }).show(ui, |ui| {
-                            ui::row(ui, |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let t = egui::RichText::new(label).color(if active { p.text } else { p.text2 });
-                                if ui.add(egui::Button::new(t).frame(false)).clicked() { switch = Some(i); }
-                                if ui.add(egui::Button::image(self.icon("i_close", 14.0)).frame(false)).on_hover_text(tr("Close")).clicked() { close = Some(i); }
+            if self.dialog != Dialog::None { ui.disable(); }
+            let n = self.docs.len();
+            // Tabs share the width: they get narrower as more files open, down to about two words.
+            // Past that, only some are shown, with arrows to step through them and a list of all files.
+            let (min_w, max_w, h, gap, ctl) = (120.0_f32, 230.0_f32, 26.0_f32, 2.0_f32, 26.0_f32);
+            let full = ui.available_width();
+            let list_w = if n > 1 { ctl + 8.0 } else { 0.0 };
+            let fit_all = full - list_w >= n as f32 * (min_w + gap);
+            let room = full - list_w - if fit_all { 0.0 } else { 2.0 * (ctl + gap) + 6.0 };
+            let vis = if fit_all { n } else { ((room / (min_w + gap)).floor() as usize).clamp(1, n) };
+            let per = ((room / vis as f32) - gap).clamp(min_w.min(room.max(40.0)), max_w);
+            if self.active < self.tab_first { self.tab_first = self.active; }
+            if self.active >= self.tab_first + vis { self.tab_first = self.active + 1 - vis; }
+            self.tab_first = self.tab_first.min(n - vis);
+            let first = self.tab_first;
+            let (hov, hov2) = if self.dark { (Color32::from_white_alpha(14), Color32::from_white_alpha(30)) } else { (Color32::from_black_alpha(12), Color32::from_black_alpha(26)) };
+            let mut close = None; let mut switch = None;
+            ui::row(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for i in first..first + vis {
+                    let d = &self.docs[i];
+                    let active = i == self.active;
+                    let (r, resp) = ui.allocate_exact_size(vec2(per, h), egui::Sense::click());
+                    let hover = resp.hovered();
+                    let fill = if active { if self.dark { Color32::from_rgb(56, 60, 67) } else { Color32::WHITE } } else if hover { hov } else { Color32::TRANSPARENT };
+                    ui.painter().rect(r, 6, fill, if active { Stroke::new(1.0_f32, p.border) } else { Stroke::NONE }, egui::StrokeKind::Inside);
+                    if active { ui.painter().line_segment([pos2(r.min.x + 6.0, r.max.y - 1.5), pos2(r.max.x - 6.0, r.max.y - 1.5)], Stroke::new(2.0_f32, p.accent)); }
+                    // the close button at the far end, the name in the rest
+                    let rtl = i18n::rtl();
+                    let xr = if rtl { Rect::from_min_size(pos2(r.min.x + 4.0, r.center().y - 9.0), vec2(18.0, 18.0)) } else { Rect::from_min_size(pos2(r.max.x - 22.0, r.center().y - 9.0), vec2(18.0, 18.0)) };
+                    let name = format!("{}{}", i18n::vis(&d.doc.name), if d.doc.dirty { " •" } else { "" });
+                    let mut job = egui::text::LayoutJob::simple_singleline(name, egui::FontId::proportional(13.0), if active { p.text } else { p.text2 });
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(per - 34.0);
+                    let g = ui.painter().layout_job(job);
+                    let tx = if rtl { r.max.x - 10.0 - g.size().x } else { r.min.x + 10.0 };
+                    ui.painter().galley(pos2(tx, r.center().y - g.size().y / 2.0), g, p.text);
+                    let xresp = ui.interact(xr, ui.id().with(("tabx", i)), egui::Sense::click());
+                    if xresp.hovered() { ui.painter().rect_filled(xr, 4, hov2); }
+                    let xc = xr.center(); let xs = Stroke::new(1.4_f32, if xresp.hovered() || active || hover { p.text } else { p.text2 });
+                    ui.painter().line_segment([xc + vec2(-4.0, -4.0), xc + vec2(4.0, 4.0)], xs);
+                    ui.painter().line_segment([xc + vec2(-4.0, 4.0), xc + vec2(4.0, -4.0)], xs);
+                    if xresp.on_hover_text(tr("Close")).clicked() || resp.middle_clicked() { close = Some(i); }
+                    else if resp.clicked() { switch = Some(i); }
+                    resp.on_hover_text(d.doc.name.clone());
+                }
+                if n > 1 {
+                    let far = if i18n::rtl() { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
+                    ui.with_layout(far, |ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let chev = |ui: &egui::Ui, r: Rect, dir: Vec2, on: bool| {
+                            let c = r.center(); let st = Stroke::new(1.8_f32, if on { p.text } else { p.text2.gamma_multiply(0.5) });
+                            let side = vec2(dir.y, -dir.x);
+                            ui.painter().line_segment([c - dir * 2.5 + side * 5.0, c + dir * 2.5], st);
+                            ui.painter().line_segment([c - dir * 2.5 - side * 5.0, c + dir * 2.5], st);
+                        };
+                        // the list of all open files
+                        let lr = ui.add(egui::Button::new("").min_size(vec2(ctl, h)).frame_when_inactive(false).corner_radius(6)).on_hover_text(tr("All open files"));
+                        chev(ui, lr.rect, vec2(0.0, 1.0), true);
+                        egui::Popup::menu(&lr).show(|ui| {
+                            ui.set_min_width(260.0);
+                            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                                for (i, d) in self.docs.iter().enumerate() {
+                                    let t = format!("{}{}", i18n::vis(&d.doc.name), if d.doc.dirty { " •" } else { "" });
+                                    if ui.add(egui::Button::new(t).selected(i == self.active).min_size(vec2(250.0, 26.0))).clicked() { switch = Some(i); ui.close(); }
+                                }
                             });
                         });
-                    }
-                    if let Some(i) = switch { self.finish_text(); self.active = i; self.sel = None; self.crop = None; self.quad = None; if matches!(self.tool, Tool::Crop | Tool::Perspective | Tool::RemoveColors | Tool::Rotate | Tool::Canvas) { self.tool = Tool::Select; } }
-                    if let Some(i) = close { self.request_close_tab(i); }
-                });
+                        if !fit_all {
+                            ui.add_space(4.0);
+                            // next and previous file (in the reading direction)
+                            let (fwd, back) = if i18n::rtl() { (vec2(-1.0, 0.0), vec2(1.0, 0.0)) } else { (vec2(1.0, 0.0), vec2(-1.0, 0.0)) };
+                            let can_next = self.active + 1 < n; let can_prev = self.active > 0;
+                            let nr = ui.add_enabled(can_next, egui::Button::new("").min_size(vec2(ctl, h)).frame_when_inactive(false).corner_radius(6)).on_hover_text(tr("Next file (Ctrl+Tab)"));
+                            chev(ui, nr.rect, fwd, can_next);
+                            if nr.clicked() { switch = Some(self.active + 1); }
+                            let pr = ui.add_enabled(can_prev, egui::Button::new("").min_size(vec2(ctl, h)).frame_when_inactive(false).corner_radius(6)).on_hover_text(tr("Previous file (Ctrl+Shift+Tab)"));
+                            chev(ui, pr.rect, back, can_prev);
+                            if pr.clicked() { switch = Some(self.active - 1); }
+                        }
+                    });
+                }
             });
+            if let Some(i) = switch { self.switch_tab(i); }
+            if let Some(i) = close { self.request_close_tab(i); }
         });
+    }
+    fn switch_tab(&mut self, i: usize) {
+        if i >= self.docs.len() || i == self.active { return; }
+        self.finish_text(); self.active = i; self.sel = None; self.crop = None; self.quad = None;
+        if matches!(self.tool, Tool::Crop | Tool::Perspective | Tool::RemoveColors | Tool::Rotate | Tool::Canvas) { self.tool = Tool::Select; }
     }
     fn status_bar(&mut self, ctx: &egui::Context) {
         let p = self.pal();
@@ -1070,8 +1150,14 @@ impl LamhaApp {
                 if let Some(d) = self.docs.get(self.active) {
                     ui.label(egui::RichText::new(format!("{} × {}", d.doc.w(), d.doc.h())).color(p.text2));
                     if let Some(pt) = self.hover_doc { ui.label(egui::RichText::new(format!("{:.0}, {:.0}", pt.x, pt.y)).color(p.text2)); }
+                    if let Some(t) = self.size_text(ui.ctx()) { ui.separator(); ui.label(egui::RichText::new(t).color(p.text2)).on_hover_text(tr("About how big the file will be when saved, with the save settings")); }
                     ui.separator();
-                    if ui.ctx().content_rect().width() > 940.0 { ui.add(egui::Label::new(egui::RichText::new(tr(self.hint())).color(p.text2)).truncate()); }
+                    let (tname, _) = TOOLS.iter().find(|(x, _, _)| *x == self.tool).map(|(_, n, k)| (*n, *k)).unwrap_or(("", ""));
+                    ui.label(egui::RichText::new(tr(tname)).strong().color(p.accent));
+                    let room = ui.available_width() - 175.0;
+                    if ui.ctx().content_rect().width() > 940.0 && room > 60.0 {
+                        ui.allocate_ui_with_layout(vec2(room, ui.available_height()), ui.layout().clone(), |ui| ui.add(egui::Label::new(egui::RichText::new(tr(self.hint())).color(p.text2)).truncate()));
+                    }
                     let far = if i18n::rtl() { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
                     ui.with_layout(far, |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -1085,6 +1171,50 @@ impl LamhaApp {
                 } else { ui.label(egui::RichText::new(tr("Ready")).color(p.text2)); }
             });
         });
+    }
+    /// "≈ 1.2 MB PNG": the size of the picture saved as it is now, worked out on another thread a moment after the last change
+    fn size_text(&mut self, ctx: &egui::Context) -> Option<String> {
+        let ai = self.active;
+        let dv = self.docs.get(ai)?;
+        let (fmt, ex) = { let s = self.shared.settings.lock().unwrap(); (if dv.doc.pdf.is_some() { "pdf".to_string() } else { s.format.clone() }, s.export()) };
+        let key = SizeKey { doc: ai, rev: dv.doc.rev, name: dv.doc.name.clone(), how: format!("{} {} {} {} {}", fmt, ex.jpg_q, ex.pdf_q, ex.max_side, ex.png_small) };
+        if self.size_seen.0 != key { self.size_seen = (key.clone(), Instant::now()); }
+        // a result came back
+        if let Some((k, rx)) = &self.size_job {
+            match rx.try_recv() {
+                Ok(n) => { if let Some(n) = n { self.size_est = Some((k.clone(), n)); } self.size_job = None; }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.size_job = None,
+                Err(_) => ctx.request_repaint_after(Duration::from_millis(250)),
+            }
+        }
+        let fresh = self.size_est.as_ref().map(|(k, _)| *k == key).unwrap_or(false);
+        if !fresh && self.size_job.is_none() {
+            let wait = Duration::from_millis(1200);
+            let since = self.size_seen.1.elapsed();
+            if since >= wait {
+                let dv = &self.docs[ai];
+                let base = dv.doc.base_pm_ready().map(Ok).unwrap_or_else(|| Err(dv.doc.base.clone()));
+                let objs = dv.doc.objs.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ext = fmt.clone();
+                std::thread::Builder::new().name("size".into()).spawn(move || {
+                    let pm = match base { Ok(b) => b, Err(img) => Arc::new(render::image_to_pixmap(&img)) };
+                    let img = render::pixmap_to_image(&render::compose(&pm, &objs, &render::RenderOpts { hide: None, base_override: None }));
+                    let path = std::env::temp_dir().join(format!("lamha-size-{}.{}", std::process::id(), ext));
+                    let n = save_image(&img, &path, &ex).ok().and_then(|_| std::fs::metadata(&path).ok()).map(|m| m.len());
+                    let _ = std::fs::remove_file(&path);
+                    let _ = tx.send(n);
+                }).ok()?;
+                self.size_job = Some((key.clone(), rx));
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else { ctx.request_repaint_after(wait - since); }
+        }
+        // the last result stays shown (greyed by the "≈") while a newer one is worked out
+        let (k, n) = self.size_est.as_ref().filter(|(k, _)| k.doc == ai && k.name == key.name && k.how == key.how)?;
+        let _ = k;
+        let mb = *n as f64 / 1_048_576.0;
+        let size = if mb >= 1.0 { format!("{:.1} MB", mb) } else { format!("{:.0} KB", (*n as f64 / 1024.0).max(1.0)) };
+        Some(format!("≈ {} {}", size, fmt.to_uppercase()))
     }
     fn hint(&self) -> &'static str {
         match self.tool {
@@ -1101,7 +1231,7 @@ impl LamhaApp {
             Tool::Blur | Tool::Pixelate => "Drag over the area to hide.", Tool::Spotlight => "Drag over the area to keep bright.",
             Tool::Crop => "Adjust the frame, then press Enter or Apply.", Tool::Perspective => "Drag the 4 corners, then press Enter or Apply.",
             Tool::Eyedrop => "Click to take a colour from the image.",
-            Tool::RemoveColors => "Click colours to remove (up to 3). Drag to limit the area.",
+            Tool::RemoveColors => "Click colours to remove (up to 16). Drag to limit the area.",
         }
     }
 
@@ -1204,6 +1334,10 @@ impl LamhaApp {
             let img = this.icon(&format!("tool{:?}", t), icon);
             let b = egui::Button::image(img).selected(this.tool == t).min_size(vec2(bw, bh)).frame_when_inactive(false).corner_radius(8);
             let r = ui.add_enabled(has, b).on_hover_text(format!("{}  ({})", tr(name), key));
+            if this.tool == t && has {
+                let pal = this.pal();
+                ui.painter().rect_stroke(r.rect.shrink(1.0), 8, Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Inside);
+            }
             if r.clicked() { this.set_tool(t); }
             r.context_menu(|ui| {
                 if ui.button(tr("Hide this tool")).clicked() {
@@ -1225,6 +1359,7 @@ impl LamhaApp {
             let r = ui.add(egui::Button::new("").selected(active).min_size(vec2(bw, bh)).frame_when_inactive(false).corner_radius(8))
                 .on_hover_text(tr("More tools"));
             Self::dots(ui, r.rect, p.text);
+            if active && has { ui.painter().rect_stroke(r.rect.shrink(1.0), 8, Stroke::new(2.0_f32, p.accent), egui::StrokeKind::Inside); }
             egui::Popup::menu(&r).show(|ui| {
                 ui.set_min_width(220.0);
                 for t in &more {
@@ -1602,6 +1737,7 @@ impl LamhaApp {
             if item(self, ui, "resize", tr("Resize")).clicked() { self.open_resize(); }
             if item(self, ui, "canvas", tr("Canvas size")).clicked() { self.set_tool(Tool::Canvas); }
             if item(self, ui, "rotate", tr("Rotate by any angle")).clicked() { self.set_tool(Tool::Rotate); }
+            if item(self, ui, "image", tr("Colours (black and white, grey...)")).clicked() { self.open_colors(); }
             if item(self, ui, "border", tr("Border")).clicked() { self.dialog = Dialog::Border; }
             if item(self, ui, "watermark", tr("Watermark")).clicked() { self.dialog = Dialog::Watermark; }
             if item(self, ui, "caption", tr("Caption")).clicked() { self.dialog = Dialog::Caption; }
@@ -1620,12 +1756,14 @@ impl LamhaApp {
     }
     fn color_removal_panel(&mut self, ui: &mut egui::Ui) {
         let p = self.pal();
-        ui::para(ui, "1. Click up to 3 colours on the image.\n2. Optional: drag a box to remove them only there.\n3. Press Apply.", p.text2);
+        ui::para(ui, "1. Click up to 16 colours on the image.\n2. Optional: drag a box to remove them only there.\n3. Press Apply.", p.text2);
         ui.add_space(6.0);
         let mut remove = None;
-        ui::row(ui, |ui| {
+        if !self.crm.colors.is_empty() { ui.label(egui::RichText::new(i18n::trf("Colours to remove: {} of 16 (click one to take it off)", &[&self.crm.colors.len()])).color(p.text2)); }
+        ui::row_wrapped(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             for (i, c) in self.crm.colors.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(vec2(40.0, 28.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(vec2(32.0, 26.0), Sense::click());
                 ui.painter().rect_filled(r, 6.0, rgba_c32(*c));
                 ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
                 if resp.on_hover_text(tr("Delete")).clicked() { remove = Some(i); }
@@ -1828,14 +1966,32 @@ impl LamhaApp {
         if let Some(d) = self.cur() { d.doc.canvas(r.width() as u32, r.height() as u32, -r.min.x as i64, -r.min.y as i64, color); d.fit_pending = true; }
         self.set_tool(Tool::Select);
     }
+    /// Pixels, centimetres or percent for the canvas numbers (centimetres need the dots per inch)
+    fn unit_row(&mut self, ui: &mut egui::Ui) {
+        ui::row(ui, |ui| {
+            ui.label(tr("Units"));
+            ui::seg(ui, &mut self.cv_unit, &[(0u8, "px"), (1u8, "cm"), (2u8, "%")]);
+        });
+        if self.cv_unit == 1 {
+            ui::row_wrapped(ui, |ui| {
+                ui.label(tr("Resolution"));
+                ui.add(egui::DragValue::new(&mut self.cv_dpi).range(30.0..=1200.0).speed(1.0).max_decimals(0).suffix(" dpi")).on_hover_text(tr("How many image pixels make one inch (2.54 cm). Screenshots are usually 96, printing usually 300."));
+                for d in [96.0, 150.0, 300.0] { if ui.add(egui::Button::new(format!("{}", d)).selected(self.cv_dpi == d).small()).clicked() { self.cv_dpi = d; } }
+            });
+        }
+    }
     fn canvas_panel(&mut self, ui: &mut egui::Ui) {
         let p = self.pal();
         let Some(cv) = self.canv else { return };
         ui::para(ui, "Drag the blue edges in to cut off what you don't need, or out to add space. Drag inside the frame to move it.", p.text2);
         let (mut w, mut h) = (cv.width().round() as u32, cv.height().round() as u32);
+        let (w0, h0) = self.docs.get(self.active).map(|d| (d.doc.w(), d.doc.h())).unwrap_or((1, 1));
+        self.unit_row(ui);
+        let (unit, dpi) = (self.cv_unit, self.cv_dpi);
         let mut ch = false;
-        ui::row(ui, |ui| { ui.label(tr("Width")); ch |= ui.add(egui::DragValue::new(&mut w).range(1..=30000).suffix(" px")).changed(); });
-        ui::row(ui, |ui| { ui.label(tr("Height")); ch |= ui.add(egui::DragValue::new(&mut h).range(1..=30000).suffix(" px")).changed(); });
+        ui::row(ui, |ui| { ui.label(tr("Width")); ch |= size_field(ui, &mut w, unit, dpi, w0, 1, 30000); });
+        ui::row(ui, |ui| { ui.label(tr("Height")); ch |= size_field(ui, &mut h, unit, dpi, h0, 1, 30000); });
+        if unit != 0 { ui.label(egui::RichText::new(format!("{} × {} px", w, h)).color(p.text2)); }
         if ch { self.canv = Some(Rect::from_min_size(cv.min, vec2(w as f32, h as f32))); }
         ui.label(tr("New space"));
         ui::row_wrapped(ui, |ui| {
@@ -1879,7 +2035,7 @@ impl LamhaApp {
     fn clear_area(&mut self) {
         let Some((x, y, w, h)) = self.area_px() else { return };
         let clear = self.area_clear;
-        if let Some(dv) = self.docs.get_mut(self.active) { let out = ops::fill_hole(&dv.doc.base, x, y, w, h, clear); dv.doc.checkpoint(); dv.doc.set_base(out); }
+        if let Some(dv) = self.docs.get_mut(self.active) { let out = ops::fill_hole(&dv.doc.base, x, y, w, h, clear); dv.doc.checkpoint(); if let Some(r) = tiny_skia::IntRect::from_xywh(x as i32, y as i32, w, h) { dv.doc.set_base_region(out, r); } else { dv.doc.set_base(out); } }
     }
     fn cut_area(&mut self) { if self.copy_area() { self.clear_area(); } }
     fn crop_area(&mut self) {
@@ -1895,7 +2051,7 @@ impl LamhaApp {
         let Some(dv) = self.docs.get_mut(self.active) else { return };
         let piece = image::imageops::crop_imm(&*dv.doc.base, x, y, w, h).to_image();
         dv.doc.checkpoint();
-        if !keep_original { let out = ops::fill_hole(&dv.doc.base, x, y, w, h, clear); dv.doc.set_base(out); }
+        if !keep_original { let out = ops::fill_hole(&dv.doc.base, x, y, w, h, clear); if let Some(r) = tiny_skia::IntRect::from_xywh(x as i32, y as i32, w, h) { dv.doc.set_base_region(out, r); } else { dv.doc.set_base(out); } }
         dv.doc.objs.push(Obj { id, kind: Kind::Image { img: Arc::new(piece), rect: Rect::from_min_size(pos2(x as f32, y as f32), vec2(w as f32, h as f32)), quad: None }, color: Rgba::BLACK, width: 0.0, dashed: false, shadow: false, opacity: 1.0, rot: 0.0 });
         dv.doc.touch();
         self.set_tool(Tool::Select);
@@ -2002,7 +2158,8 @@ impl LamhaApp {
         self.hover_doc = resp.hover_pos().map(to_doc);
 
         // ---- compose & upload
-        let preview_key = if self.tool == Tool::RemoveColors && !self.crm.colors.is_empty() { self.update_crm_preview() } else { 0 };
+        let preview_key = if self.tool == Tool::RemoveColors && !self.crm.colors.is_empty() { self.update_crm_preview() }
+            else if self.dialog == Dialog::Colors { self.update_cm_preview() } else { 0 };
         let rev = self.docs[ai].doc.rev;
         // While one object is moved or resized, the rest of the picture stays as it is: draw that rest once,
         // and only the moving object again on each mouse move. (Blur, pixelate and spotlight change what lies
@@ -2015,7 +2172,7 @@ impl LamhaApp {
          .filter(|_| preview_key == 0);
         match (moving, self.live) {
             (Some(id), Some((lid, _))) if lid == id => {}
-            (Some(id), _) => self.live = Some((id, rev)),
+            (Some(id), _) => { self.live = Some((id, rev)); self.live_tex = None; self.live_shift = Vec2::ZERO; }
             (None, _) => { self.live = None; self.live_tex = None; }
         }
         let key = match self.live { Some((id, r0)) => (ai, u64::MAX - id, r0 ^ 0x8000_0000_0000_0000), None => (ai, rev, preview_key) };
@@ -2039,18 +2196,20 @@ impl LamhaApp {
             let hide = self.live.map(|(id, _)| id);
             let big = (iw as u64 * ih as u64) > 6_000_000;
             // the image as a drawable picture: for a big one that conversion also runs on the other thread
-            let base: Result<Arc<Pixmap>, Arc<RgbaImage>> = match (preview_key != 0, self.crm.preview.clone()) {
+            let pv = if self.dialog == Dialog::Colors { self.cm_preview.as_ref().map(|(_, p)| p.clone()) } else { self.crm.preview.clone() };
+            let base: Result<Arc<Pixmap>, Arc<RgbaImage>> = match (preview_key != 0, pv) {
                 (true, Some(pv)) => Ok(pv),
                 _ => match self.docs[ai].doc.base_pm_ready() { Some(b) => Ok(b), None if big => Err(self.docs[ai].doc.base.clone()), None => Ok(self.docs[ai].doc.base_pixmap()) },
             };
             let visible: Vec<Obj> = self.docs[ai].doc.objs.iter().filter(|o| Some(o.id) != hide).cloned().collect();
             let mut relayout = self.tiles_dirty || self.tiles.is_empty() || self.view_k != want_k;
             let mut waiting = false;
-            let plan = match &base { Ok(b) => crate::view::plan(self.drawn.as_ref(), ai, b, &visible), Err(_) => crate::view::Plan::Full };
+            let edit = if preview_key == 0 { self.docs[ai].doc.base_edit } else { None };
+            let plan = match &base { Ok(b) => crate::view::plan(self.drawn.as_ref(), ai, b, edit, &visible), Err(_) => crate::view::Plan::Full };
             match plan {
                 crate::view::Plan::Nothing => {}
                 crate::view::Plan::Area(r) => {
-                    if let Some(d) = self.drawn.as_mut() { crate::view::area(d, &visible, r); }
+                    if let (Some(d), Ok(b)) = (self.drawn.as_mut(), &base) { crate::view::area(d, b, &visible, r); }
                     if !relayout {
                         // send only the changed part of each tile it touches (tiles not made yet are made from the new picture later)
                         let b = 1i32 << self.view_k;
@@ -2078,7 +2237,8 @@ impl LamhaApp {
                             self.job = Some((key, rx));
                         }
                         // another picture's tiles must not stay on screen meanwhile
-                        let same = match (&self.drawn, &base) { (Some(d), Ok(b)) => d.doc == ai && Arc::ptr_eq(&d.base, b), (Some(d), Err(_)) => d.doc == ai && self.docs[ai].doc.base_pm_ready().map(|b| Arc::ptr_eq(&b, &d.base)).unwrap_or(false), _ => false };
+                        // the same picture (even with its image changed): the old tiles stay on screen until the new ones are ready
+                        let same = self.drawn.as_ref().map(|d| d.doc == ai && d.pm.width() == iw && d.pm.height() == ih).unwrap_or(false);
                         if !same { self.tiles.clear(); self.tile_px.clear(); }
                         waiting = true;
                         relayout = false;
@@ -2174,19 +2334,28 @@ impl LamhaApp {
             // the object being moved, drawn on its own small layer
             if let Some((id, _)) = self.live {
                 let size = self.docs[ai].doc.size();
-                if let Some(o) = self.obj(id).cloned() {
-                    match live_layer(&o, size.x, size.y) {
-                        Some((pm, r)) => {
-                            let ci = ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
-                            let opts = if zoom > 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
-                            let tex = match self.live_tex.take() { Some((mut t, _)) => { t.set(ci, opts); t } None => ctx.load_texture("live", ci, opts) };
-                            self.live_tex = Some((tex, r));
+                // Only moved (not resized or turned) since its picture was made: the same picture is simply
+                // shown further along, with no drawing at all. That keeps a big piece smooth to drag.
+                let moving_only = matches!(self.drag, Some(Drag::Move { .. }));
+                let reuse = moving_only && matches!(&self.live_tex, Some((_, _, _, true)));
+                if !reuse {
+                    if let Some(o) = self.obj(id).cloned() {
+                        let scale = (zoom * ctx.pixels_per_point() * 1.25).min(1.0);
+                        let max_side = ctx.input(|i| i.max_texture_side).min(8192) as f32;
+                        match live_layer(&o, size.x, size.y, scale, max_side, moving_only) {
+                            Some((pm, r, whole)) => {
+                                let ci = ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
+                                let opts = if zoom > 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+                                let tex = match self.live_tex.take() { Some((mut t, ..)) => { t.set(ci, opts); t } None => ctx.load_texture("live", ci, opts) };
+                                self.live_tex = Some((tex, r, self.live_shift, whole));
+                            }
+                            None => self.live_tex = None,
                         }
-                        None => self.live_tex = None,
                     }
                 }
-                if let Some((t, r)) = &self.live_tex {
-                    painter.image(t.id(), Rect::from_min_max(to_scr(r.min), to_scr(r.max)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                if let Some((t, r, at, _)) = &self.live_tex {
+                    let r = r.translate(self.live_shift - *at);
+                    painter.with_clip_rect(img_rect.intersect(painter.clip_rect())).image(t.id(), Rect::from_min_max(to_scr(r.min), to_scr(r.max)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
             }
         }
@@ -2237,7 +2406,8 @@ impl LamhaApp {
         if resp.double_clicked() {
             match self.tool {
                 Tool::Crop => self.apply_crop(), Tool::Perspective => self.apply_perspective(), Tool::Rotate => self.apply_rotate(), Tool::Canvas => self.apply_canvas(),
-                Tool::RemoveColors => self.apply_color_removal(),
+                // not for Remove colours: there each click picks a colour, and two quick clicks applied the removal
+                // at once and emptied the list of picked colours
                 Tool::Area => { if let (Some(a), Some(pp)) = (self.area, pointer) { if a.contains(to_doc(pp)) { self.crop_area(); } } }
                 _ => {}
             }
@@ -2353,6 +2523,19 @@ impl LamhaApp {
         }
     }
 
+    fn open_colors(&mut self) { if !self.docs.is_empty() { self.cm_preview = None; self.dialog = Dialog::Colors; } }
+    fn update_cm_preview(&mut self) -> u64 {
+        let Some(d) = self.docs.get(self.active) else { return 0 };
+        let mut k: u64 = 1469598103934665603;
+        let mut mix = |v: u64| { k ^= v; k = k.wrapping_mul(1099511628211); };
+        mix(d.doc.rev); mix(self.cm_mode as u64 + 1); mix(self.cm_amount.to_bits() as u64); mix(self.active as u64);
+        if self.cm_preview.as_ref().map(|(pk, _)| *pk) != Some(k) {
+            let mode = ops::COLOR_MODES.get(self.cm_mode).map(|m| m.0).unwrap_or("gray");
+            let img = ops::color_mode(&d.doc.base, mode, self.cm_amount);
+            self.cm_preview = Some((k, Arc::new(render::image_to_pixmap(&img))));
+        }
+        k
+    }
     fn update_crm_preview(&mut self) -> u64 {
         // a cheap key from the parameters
         let mut k: u64 = 1469598103934665603;
@@ -2514,6 +2697,7 @@ impl LamhaApp {
                     if first { d.checkpoint(); }
                     if let Some(o) = d.objs.iter_mut().find(|o| o.id == id) { o.translate(delta); }
                     d.touch();
+                    self.live_shift += delta;
                 }
             }
             Drag::Handle { h, moved, orig } => {
@@ -2622,8 +2806,10 @@ impl LamhaApp {
                             self.say(i18n::trf("Colour {} picked and copied", &[&hex]));
                             self.tool = Tool::Select;
                         } else {
-                            if self.crm.colors.len() >= 3 { self.crm.colors.remove(0); }
-                            self.crm.colors.push(c); self.crm.key = 0;
+                            if !self.crm.colors.contains(&c) {
+                                if self.crm.colors.len() >= 16 { self.crm.colors.remove(0); }
+                                self.crm.colors.push(c); self.crm.key = 0;
+                            }
                         }
                     }
                 }
@@ -2736,20 +2922,23 @@ impl LamhaApp {
                     let (w0, h0) = self.docs.get(self.active).map(|d| (d.doc.w(), d.doc.h())).unwrap_or((1, 1));
                     ui::seg(ui, &mut self.cv_mode, &[(0u8, tr("Add space around")), (1u8, tr("Set exact size"))]);
                     ui.add_space(4.0);
+                    self.unit_row(ui);
+                    let (unit, dpi) = (self.cv_unit, self.cv_dpi);
                     let (nw, nh, x, y);
                     if self.cv_mode == 0 {
                         ui::check(ui, &mut self.d_pad_each, tr("Different size for each side"));
                         if self.d_pad_each {
-                            for (i, l) in ["Top", "Right", "Bottom", "Left"].iter().enumerate() { ui::row(ui, |ui| { ui.label(tr(l)); ui.add(egui::DragValue::new(&mut self.d_pad[i]).range(0..=5000).suffix(" px")); }); }
+                            // percent of the height for top and bottom, of the width for the sides
+                            for (i, l) in ["Top", "Right", "Bottom", "Left"].iter().enumerate() { ui::row(ui, |ui| { ui.label(tr(l)); size_field(ui, &mut self.d_pad[i], unit, dpi, if i % 2 == 0 { h0 } else { w0 }, 0, 20000); }); }
                         } else {
                             let mut v = self.d_pad[0];
-                            ui::row(ui, |ui| { ui.label(tr("All sides")); if ui.add(egui::DragValue::new(&mut v).range(0..=5000).suffix(" px")).changed() { self.d_pad = [v; 4]; } });
+                            ui::row(ui, |ui| { ui.label(tr("All sides")); if size_field(ui, &mut v, unit, dpi, w0.min(h0), 0, 20000) { self.d_pad = [v; 4]; } });
                         }
                         let pd = self.d_pad;
                         nw = w0 + pd[1] + pd[3]; nh = h0 + pd[0] + pd[2]; x = pd[3] as i64; y = pd[0] as i64;
                     } else {
-                        ui::row(ui, |ui| { ui.label(tr("Width")); ui.add(egui::DragValue::new(&mut self.cv_w).range(1..=30000).suffix(" px")); });
-                        ui::row(ui, |ui| { ui.label(tr("Height")); ui.add(egui::DragValue::new(&mut self.cv_h).range(1..=30000).suffix(" px")); });
+                        ui::row(ui, |ui| { ui.label(tr("Width")); size_field(ui, &mut self.cv_w, unit, dpi, w0, 1, 30000); });
+                        ui::row(ui, |ui| { ui.label(tr("Height")); size_field(ui, &mut self.cv_h, unit, dpi, h0, 1, 30000); });
                         ui.label(tr("Position of the image"));
                         ui::grid_box(ui, |ui| { egui::Grid::new("anchor").spacing([3.0, 3.0]).show(ui, |ui| {
                             for i in 0..9u8 { let on = self.cv_anchor == i; let r = ui.add(egui::Button::new("").selected(on).min_size(vec2(30.0, 26.0))); let c = r.rect.center(); if on { ui.painter().circle_filled(c, 5.0, p.accent); } else { ui.painter().circle_stroke(c, 4.5, Stroke::new(1.5_f32, p.text2)); } if r.clicked() { self.cv_anchor = i; } if i % 3 == 2 { ui.end_row(); } }
@@ -2772,6 +2961,36 @@ impl LamhaApp {
                         if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
                     });
                 }));
+            }
+            Dialog::Colors => {
+                let w = egui::Window::new(egui::RichText::new(tr("Colours")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-20.0, 90.0]).min_width(340.0);
+                w.show(ctx, |ui| ui::column(ui, |ui| {
+                    ui::para(ui, "Changes the colours of the picture. Arrows, text and other items keep theirs.", p.text2);
+                    ui.add_space(4.0);
+                    let before = self.cm_mode;
+                    ui::row_wrapped(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        for (i, (_, name)) in ops::COLOR_MODES.iter().enumerate() {
+                            if ui.add(egui::Button::new(tr(name)).selected(self.cm_mode == i).min_size(vec2(150.0, 28.0))).clicked() { self.cm_mode = i; }
+                        }
+                    });
+                    let bw = ops::COLOR_MODES.get(self.cm_mode).map(|m| m.0 == "bw").unwrap_or(false);
+                    if self.cm_mode != before { self.cm_amount = if bw { 50.0 } else { 100.0 }; }
+                    ui.add_space(4.0);
+                    ui::slider(ui, if bw { tr("Black below (%)") } else { tr("Strength (%)") }, &mut self.cm_amount, 0.0..=100.0);
+                    ui::para(ui, "The image shows the result. Nothing changes until you press Apply.", p.text2);
+                    ui.add_space(8.0);
+                    ui::row(ui, |ui| {
+                        if ui::primary_key(ui, tr("Apply"), &p, enter, true) {
+                            let mode = ops::COLOR_MODES.get(self.cm_mode).map(|m| m.0).unwrap_or("gray");
+                            let amt = self.cm_amount;
+                            if let Some(d) = self.cur() { let out = ops::color_mode(&d.doc.base, mode, amt); d.doc.checkpoint(); d.doc.set_base(out); }
+                            close = true;
+                        }
+                        if ui::cancel_key(ui, tr("Cancel")).clicked() { close = true; }
+                    });
+                }));
+                if close { self.cm_preview = None; }
             }
             Dialog::Border => {
                 win(tr("Border")).show(ctx, |ui| ui::column(ui, |ui| {
@@ -3269,22 +3488,59 @@ fn apply_handle(o: &mut Obj, orig: &Obj, h: Handle, p: Pos2, shift: bool) {
 }
 
 /// One object drawn alone on a layer just big enough for it (in document pixels), and where that layer goes
-fn live_layer(o: &Obj, doc_w: f32, doc_h: f32) -> Option<(Pixmap, Rect)> {
+/// The moving object drawn on its own. `scale` below 1 draws it smaller (the screen shows it smaller anyway);
+/// `whole` keeps the parts outside the image, so it can be slid along without drawing it again.
+fn live_layer(o: &Obj, doc_w: f32, doc_h: f32, scale: f32, max_side: f32, whole: bool) -> Option<(Pixmap, Rect, bool)> {
     let bb = o.bbox(render::text_size(o));
     // room for a text's glow or shadow too
     let glow = if let Kind::Text { style, .. } = &o.kind { if style.fx.effect > 0 { style.size * style.fx.effect_size * 3.0 + style.size * 0.1 } else { 0.0 } } else { 0.0 };
     let half = bb.size().length() / 2.0 + o.width * 2.0 + 24.0 + glow;
-    let area = Rect::from_center_size(bb.center(), Vec2::splat(half * 2.0)).intersect(Rect::from_min_size(Pos2::ZERO, vec2(doc_w, doc_h)));
+    let around = Rect::from_center_size(bb.center(), Vec2::splat(half * 2.0));
+    let page = Rect::from_min_size(Pos2::ZERO, vec2(doc_w, doc_h));
+    // drawing it whole costs more memory: only when it is not far bigger than the image
+    let whole = whole && around.area() <= page.area() * 2.0 + 4_000_000.0;
+    let area = if whole { around } else { around.intersect(page) };
     if area.width() < 1.0 || area.height() < 1.0 { return None; }
     let (x0, y0) = (area.min.x.floor(), area.min.y.floor());
-    let (w, h) = ((area.max.x.ceil() - x0) as u32, (area.max.y.ceil() - y0) as u32);
+    let (aw, ah) = (area.max.x.ceil() - x0, area.max.y.ceil() - y0);
+    // never bigger than the screen needs, than the graphics card takes, or than about 16 million pixels
+    let s = scale.min(max_side / aw.max(ah)).min((16_000_000.0 / (aw * ah)).sqrt()).clamp(0.02, 1.0);
+    let (w, h) = ((aw * s).ceil() as u32, (ah * s).ceil() as u32);
     let mut pm = Pixmap::new(w.max(1), h.max(1))?;
     let mut o2 = o.clone();
     o2.translate(vec2(-x0, -y0));
+    if s < 1.0 { o2.scale(s, s); }
     let mut spot = false;
-    render::draw_object(&mut pm, &o2, doc_w, doc_h, &mut spot, std::slice::from_ref(&o2));
-    Some((pm, Rect::from_min_size(pos2(x0, y0), vec2(w as f32, h as f32))))
+    render::draw_object(&mut pm, &o2, doc_w * s, doc_h * s, &mut spot, std::slice::from_ref(&o2));
+    Some((pm, Rect::from_min_size(pos2(x0, y0), vec2(aw, ah)), whole))
 }
+
+/// A length kept in pixels but typed in pixels (unit 0), centimetres (1, at `dpi`) or percent of `whole` pixels (2)
+fn size_field(ui: &mut egui::Ui, px: &mut u32, unit: u8, dpi: f32, whole: u32, min: u32, max: u32) -> bool {
+    let changed = match unit {
+        1 => {
+            let per = dpi.max(1.0) / 2.54;
+            let mut cm = *px as f32 / per;
+            let r = ui.add(egui::DragValue::new(&mut cm).range(min as f32 / per..=max as f32 / per).speed(0.02).max_decimals(2).suffix(" cm"));
+            if r.changed() { *px = (cm * per).round() as u32; }
+            r.changed()
+        }
+        2 => {
+            let whole = whole.max(1) as f32;
+            let mut pc = *px as f32 / whole * 100.0;
+            let r = ui.add(egui::DragValue::new(&mut pc).range(min as f32 / whole * 100.0..=max as f32 / whole * 100.0).speed(0.2).max_decimals(1).suffix(" %"));
+            if r.changed() { *px = (pc / 100.0 * whole).round() as u32; }
+            r.changed()
+        }
+        _ => ui.add(egui::DragValue::new(px).range(min..=max).suffix(" px")).changed(),
+    };
+    if changed { *px = (*px).clamp(min, max); }
+    changed
+}
+
+/// What a size estimate was worked out for
+#[derive(Clone, Default, PartialEq)]
+struct SizeKey { doc: usize, rev: u64, name: String, how: String }
 
 // ====================================================================== printing
 pub struct PrintUi {

@@ -24,6 +24,9 @@ pub struct Document {
     redo: Vec<Snapshot>,
     /// set when this picture is a page of an opened PDF
     pub pdf: Option<PdfOrigin>,
+    /// the last change of the image itself when it touched only one area: (picture before, picture after, area),
+    /// so the screen can redraw just that area
+    pub base_edit: Option<(usize, usize, tiny_skia::IntRect)>,
 }
 /// Where a page came from, so the pages can be saved back as one PDF with their own paper size
 #[derive(Clone, Debug)]
@@ -31,7 +34,7 @@ pub struct PdfOrigin { pub file: PathBuf, pub group: u64, pub page: usize, pub p
 
 impl Document {
     pub fn new(img: RgbaImage, name: &str) -> Document {
-        Document { name: name.to_string(), source_path: None, saved_path: None, base: Arc::new(img), base_pm: None, objs: Vec::new(), next_num: 1, dirty: false, rev: 1, undo: Vec::new(), redo: Vec::new(), pdf: None }
+        Document { name: name.to_string(), source_path: None, saved_path: None, base: Arc::new(img), base_pm: None, objs: Vec::new(), next_num: 1, dirty: false, rev: 1, undo: Vec::new(), redo: Vec::new(), pdf: None, base_edit: None }
     }
     pub fn w(&self) -> u32 { self.base.width() }
     pub fn h(&self) -> u32 { self.base.height() }
@@ -65,7 +68,25 @@ impl Document {
     pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
     pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
 
-    pub fn set_base(&mut self, img: RgbaImage) { self.base = Arc::new(img); self.base_pm = None; self.touch(); }
+    pub fn set_base(&mut self, img: RgbaImage) { self.base = Arc::new(img); self.base_pm = None; self.base_edit = None; self.touch(); }
+    /// The image changed only inside `r` (same size): the drawable picture is patched there instead of made again
+    pub fn set_base_region(&mut self, img: RgbaImage, r: tiny_skia::IntRect) {
+        let same_size = img.dimensions() == self.base.dimensions();
+        self.base = Arc::new(img);
+        match (&self.base_pm, same_size) {
+            (Some(old), true) => {
+                let mut pm: Pixmap = (**old).clone();
+                let part = image::imageops::crop_imm(&*self.base, r.x() as u32, r.y() as u32, r.width(), r.height()).to_image();
+                let ppm = render::image_to_pixmap(&part);
+                pm.draw_pixmap(r.x(), r.y(), ppm.as_ref(), &tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() }, tiny_skia::Transform::identity(), None);
+                let new = Arc::new(pm);
+                self.base_edit = Some((Arc::as_ptr(old) as usize, Arc::as_ptr(&new) as usize, r));
+                self.base_pm = Some(new);
+            }
+            _ => { self.base_pm = None; self.base_edit = None; }
+        }
+        self.touch();
+    }
     pub fn compose(&mut self, hide: Option<u64>, base_override: Option<&Pixmap>) -> Pixmap {
         let b = self.base_pixmap();
         render::compose(&b, &self.objs, &render::RenderOpts { hide, base_override })

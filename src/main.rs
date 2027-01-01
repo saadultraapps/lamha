@@ -80,7 +80,9 @@ fn main() {
         log(&format!("PANIC in {}: {}{}", std::thread::current().name().unwrap_or("thread"), msg, loc));
     }));
     #[cfg(windows)]
-    if args.len() > 3 && args[1] == "--install-update" { std::process::exit(win::install_update(&args[2], &args[3])); }
+    if args.len() > 3 && args[1] == "--install-update" { std::process::exit(win::install_update(&args[2], &args[3], args.get(4).and_then(|p| p.parse().ok()))); }
+    #[cfg(windows)]
+    if args.len() > 3 && args[1] == "--remove-old" { std::process::exit(win::remove_old(&args[2], &args[3])); }
     if args.len() > 2 && args[1] == "--selftest" {
         let r = selftest::run(std::path::Path::new(&args[2]), args.get(3).map(std::path::Path::new));
         println!("{:?}", r);

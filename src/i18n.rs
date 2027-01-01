@@ -126,6 +126,30 @@ fn ar_table() -> &'static HashMap<&'static str, &'static str> {
     T.get_or_init(|| AR.iter().copied().collect())
 }
 const AR: &[(&str, &str)] = &[
+    ("About how big the file will be when saved, with the save settings", "الحجم التقريبي للملف عند حفظه، بإعدادات الحفظ الحالية"),
+    ("All open files", "كل الملفات المفتوحة"),
+    ("Black below (%)", "حد الأسود (٪)"),
+    ("Changes the colours of the picture. Arrows, text and other items keep theirs.", "يغيّر ألوان الصورة. الأسهم والنصوص والعناصر الأخرى تبقى بألوانها."),
+    ("Colours (black and white, grey...)", "الألوان (أبيض وأسود، رمادي...)"),
+    ("Colours to remove: {} of 16 (click one to take it off)", "الألوان المختارة للحذف: {} من ١٦ (اضغط على لون لإزالته من القائمة)"),
+    ("How many image pixels make one inch (2.54 cm). Screenshots are usually 96, printing usually 300.", "عدد البكسلات في البوصة (٢٫٥٤ سم). لقطات الشاشة عادة ٩٦، والطباعة عادة ٣٠٠."),
+    ("Next file (Ctrl+Tab)", "الملف التالي (Ctrl+Tab)"),
+    ("Previous file (Ctrl+Shift+Tab)", "الملف السابق (Ctrl+Shift+Tab)"),
+    ("Resolution", "الدقة"),
+    ("Strength (%)", "القوة (٪)"),
+    ("The image shows the result. Nothing changes until you press Apply.", "الصورة تعرض النتيجة، ولا يتغير شيء حتى تضغط تطبيق."),
+    ("Units", "الوحدة"),
+    ("Grayscale", "رمادي"),
+    ("Sepia", "بني قديم (سيبيا)"),
+    ("Negative (invert)", "سالب (عكس الألوان)"),
+    ("Warm", "دافئ"),
+    ("Cool", "بارد"),
+    ("More colourful", "ألوان أقوى"),
+    ("Less colourful", "ألوان أهدأ"),
+    ("Brighter", "أفتح"),
+    ("Darker", "أغمق"),
+    ("More contrast", "تباين أعلى"),
+    ("Fewer colours (poster)", "ألوان أقل (ملصق)"),
     // capture
     ("Capture", "التقاط"), ("New capture", "لقطة جديدة"), ("Region", "منطقة"), ("Capture region", "التقاط منطقة"), ("Full screen", "الشاشة كاملة"), ("Window", "نافذة"),
     ("Scrolling", "مع التمرير"), ("Scrolling capture", "لقطة مع التمرير"), ("Repeat last region", "تكرار آخر منطقة"), ("Delay", "تأخير"),
@@ -156,7 +180,7 @@ const AR: &[(&str, &str)] = &[
     ("Pick a tool. Right-click returns to Select. Ctrl + wheel zooms, Space + drag moves the view.", "اختر أداة. الزر الأيمن يرجعك للتحديد. Ctrl مع العجلة للتكبير، والمسافة مع السحب لتحريك العرض."),
     ("Double-click a text on the image to edit it.", "اضغط مرتين على النص في الصورة لتعديله."),
     // remove colours
-    ("1. Click up to 3 colours on the image.\n2. Optional: drag a box to remove them only there.\n3. Press Apply.", "١. اضغط على حتى ٣ ألوان في الصورة.\n٢. اختياري: اسحب مربعاً لمسحها داخله فقط.\n٣. اضغط تطبيق."),
+    ("1. Click up to 16 colours on the image.\n2. Optional: drag a box to remove them only there.\n3. Press Apply.", "١. اضغط على حتى ١٦ لوناً في الصورة.\n٢. اختياري: اسحب مربعاً لمسحها داخله فقط.\n٣. اضغط تطبيق."),
     ("No colour picked yet", "لم تختر لوناً بعد"), ("Tolerance", "التسامح"), ("Soft edges", "نعومة الحواف"), ("Area: whole image", "المساحة: الصورة كاملة"), ("Area: {} x {} px", "المساحة: {} × {} بكسل"),
     ("Removed areas become transparent. JPG and PDF show them as white.", "الأجزاء الممسوحة تصير شفافة، وتظهر بيضاء في JPG وPDF."),
     // status & hints
@@ -170,7 +194,7 @@ const AR: &[(&str, &str)] = &[
     ("Click to place the next number. Drag to add a pointer.", "اضغط لوضع الرقم التالي، واسحب لإضافة مؤشر."),
     ("Drag over the area to hide.", "اسحب فوق المنطقة لإخفائها."), ("Drag over the area to keep bright.", "اسحب فوق المنطقة لإبقائها مضيئة."),
     ("Adjust the frame, then press Enter or Apply.", "عدّل الإطار ثم اضغط Enter أو تطبيق."), ("Drag the 4 corners, then press Enter or Apply.", "اسحب الزوايا الأربع ثم اضغط Enter أو تطبيق."),
-    ("Click to take a colour from the image.", "اضغط لأخذ لون من الصورة."), ("Click colours to remove (up to 3). Drag to limit the area.", "اضغط على الألوان المراد مسحها (حتى ٣). اسحب لتحديد المساحة."),
+    ("Click to take a colour from the image.", "اضغط لأخذ لون من الصورة."), ("Click colours to remove (up to 16). Drag to limit the area.", "اضغط على الألوان المراد مسحها (حتى ١٦). اسحب لتحديد المساحة."),
     // welcome
     ("Screen capture and image editor", "تصوير الشاشة وتعديل الصور"), ("You can also drag image files into this window.", "تقدر أيضاً تسحب ملفات الصور إلى هذه النافذة."),
     ("Lamha keeps running next to the clock; the shortcuts work from anywhere.", "لمحة يبقى يعمل بجانب الساعة، والاختصارات تعمل من أي مكان."),

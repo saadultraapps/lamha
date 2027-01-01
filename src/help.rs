@@ -69,13 +69,15 @@ pub const TOPICS: &[Topic] = &[
         ("Merge: put several open images side by side or one under another in one picture.", "الدمج: ضع عدة صور مفتوحة جنباً إلى جنب أو فوق بعضها في صورة واحدة."),
     ]},
     Topic { en: "Remove colours (background)", ar: "حذف الألوان (الخلفية)", lines: &[
-        ("Remove colours (E): pick up to three colours and the area to clean. Those colours turn see-through there, without any AI.", "حذف الألوان (E): اختر حتى ثلاثة ألوان والمنطقة المطلوبة، فتصبح هذه الألوان شفافة فيها، بدون ذكاء اصطناعي."),
+        ("Remove colours (E): click up to 16 colours and, if you like, drag the area to clean. Those colours turn see-through there, without any AI.", "حذف الألوان (E): اضغط على حتى 16 لوناً، ويمكنك سحب المنطقة المطلوبة، فتصبح هذه الألوان شفافة فيها، بدون ذكاء اصطناعي."),
+        ("The picked colours show as small squares in the side panel. Click a square to take that colour off the list. The image shows the result, and nothing changes until you press Apply.", "الألوان المختارة تظهر كمربعات صغيرة في اللوحة الجانبية. اضغط على مربع لإزالة لونه من القائمة. الصورة تعرض النتيجة، ولا يتغير شيء حتى تضغط تطبيق."),
         ("The tolerance slider decides how close a colour must be to be removed. Press Enter to apply.", "شريط التفاوت يحدد مدى قرب اللون ليُحذف. اضغط Enter للتطبيق."),
         ("Save as PNG or WebP to keep the see-through parts.", "احفظ بصيغة PNG أو WebP لتبقى الأجزاء الشفافة."),
     ]},
     Topic { en: "The Image menu", ar: "قائمة الصورة", lines: &[
         ("Resize (F2): change the picture size in pixels or percent.", "تغيير الحجم (F2): غيّر حجم الصورة بالبكسل أو بالنسبة المئوية."),
-        ("Canvas size: add space around the picture in any colour.", "حجم الكانفاس: أضف مساحة حول الصورة بأي لون."),
+        ("Canvas size: add space around the picture in any colour, or set an exact size. Sizes can be typed in pixels, centimetres (with the resolution in dpi) or percent.", "حجم الكانفاس: أضف مساحة حول الصورة بأي لون، أو حدد مقاساً دقيقاً. المقاسات تُكتب بالبكسل أو بالسنتيمتر (مع الدقة بالنقطة في البوصة) أو بالنسبة المئوية."),
+        ("Colours: grayscale, black and white, sepia, negative, warm, cool, brighter, darker, more contrast and more. The image shows the result before you apply it; arrows and text keep their colours.", "الألوان: رمادي، أبيض وأسود، سيبيا، سالب، دافئ، بارد، أفتح، أغمق، تباين أعلى وغيرها. الصورة تعرض النتيجة قبل التطبيق، والأسهم والنصوص تبقى بألوانها."),
         ("Border, Watermark and Caption: add a frame, your name or logo text, or a line of text under the picture.", "الإطار والعلامة المائية والتعليق: أضف إطاراً، أو اسمك أو نص شعارك، أو سطراً تحت الصورة."),
         ("Flip horizontal or vertical, and rotate by any angle.", "القلب أفقياً أو رأسياً، والتدوير بأي زاوية."),
     ]},
@@ -109,6 +111,8 @@ pub const TOPICS: &[Topic] = &[
     ]},
     Topic { en: "Keyboard shortcuts", ar: "اختصارات لوحة المفاتيح", lines: &[
         ("Esc, one step at a time: leave the current tool or selection, then close this image and show the next one, and with no image left hide Lamha next to the clock.", "Esc خطوة بخطوة: يخرج من الأداة أو التحديد الحالي، ثم يغلق الصورة الحالية ويعرض التالية، وإذا لم تبق صور يخفي لمحة بجوار الساعة."),
+        ("With many images open, the tabs get narrower. When they no longer fit, the arrows at the end of the tab row move to the next or previous image, and the button beside them lists all open images.", "عند فتح صور كثيرة تصغر التبويبات. وإذا لم تتسع كلها، فالسهمان في آخر صف التبويبات ينقلان للصورة التالية أو السابقة، والزر بجانبهما يعرض قائمة بكل الصور المفتوحة."),
+        ("The status bar shows the chosen tool, and about how big the file will be when saved with your save settings.", "شريط الحالة يعرض الأداة المختارة، والحجم التقريبي للملف عند حفظه بإعدادات الحفظ الحالية."),
         ("Ctrl+Tab or Ctrl+Page Down: next image. Ctrl+Shift+Tab or Ctrl+Page Up: previous image. Ctrl+W: close this image.", "Ctrl+Tab أو Ctrl+Page Down: الصورة التالية. Ctrl+Shift+Tab أو Ctrl+Page Up: الصورة السابقة. Ctrl+W: إغلاق الصورة الحالية."),
         ("Ctrl+Z undo, Ctrl+Y redo, Ctrl+O open, Ctrl+V paste, Ctrl+P print, Ctrl+N new capture.", "Ctrl+Z تراجع، Ctrl+Y إعادة، Ctrl+O فتح، Ctrl+V لصق، Ctrl+P طباعة، Ctrl+N التقاط جديد."),
         ("Ctrl+plus and Ctrl+minus zoom, Ctrl+0 or Home fits the picture to the window, Ctrl+1 shows it at actual size.", "Ctrl+زائد وCtrl+ناقص للتكبير والتصغير، Ctrl+0 أو Home لملاءمة الصورة للنافذة، Ctrl+1 للحجم الحقيقي."),

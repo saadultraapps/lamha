@@ -282,7 +282,7 @@ pub fn swap_and_restart(exe: &std::path::Path, new: &std::path::Path, version: &
     if crate::update::needs_admin() {
         // ask Windows for permission and let the new copy, run as administrator, put itself in place
         unsafe {
-            let args = wz(&format!("--install-update \"{}\" {}", exe.display(), version));
+            let args = wz(&format!("--install-update \"{}\" {} {}", exe.display(), version, std::process::id()));
             let (verb, file) = (wz("runas"), wz(&new.to_string_lossy()));
             let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -379,7 +379,7 @@ pub fn known_pictures() -> Option<std::path::PathBuf> {
 pub fn open_url(u: &str) { unsafe { let (op, w) = (wz("open"), wz(u)); ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL); } }
 /// Run as administrator by an update of a copy in Program Files: put this program in place of `target`.
 /// Returns the exit code: 0 when done.
-pub fn install_update(target: &str, version: &str) -> i32 {
+pub fn install_update(target: &str, version: &str, old_pid: Option<u32>) -> i32 {
     let target = std::path::PathBuf::from(target);
     // only ever replaces an existing Lamha.exe
     if !target.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("Lamha.exe")).unwrap_or(false) || !target.is_file() { return 2; }
@@ -390,9 +390,16 @@ pub fn install_update(target: &str, version: &str) -> i32 {
     if std::fs::rename(&target, &old).is_err() { return 4; }
     if std::fs::copy(&me, &target).is_err() { let _ = std::fs::rename(&old, &target); return 5; }
     unsafe {
-        // the running old copy holds Lamha.old.exe: remove it when Windows restarts
+        // The running old copy holds Lamha.old.exe until it closes, and the new copy, run without
+        // administrator rights, may not delete it from Program Files. So a helper with those rights
+        // waits for the old copy to close and then deletes it; a restart of Windows is the fallback.
         let o = wz(&old.to_string_lossy());
-        if std::fs::remove_file(&old).is_err() { MoveFileExW(o.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT); }
+        if std::fs::remove_file(&old).is_err() {
+            MoveFileExW(o.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+            if let Some(pid) = old_pid {
+                let _ = std::process::Command::new(&me).arg("--remove-old").arg(&old).arg(pid.to_string()).spawn();
+            }
+        }
         let mut key: HKEY = std::ptr::null_mut();
         let path = wz("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Lamha");
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &mut key) == 0 {
@@ -1300,4 +1307,23 @@ pub fn print_pages(name: &str, s: &crate::print::PrintSettings, devmode: Option<
         DeleteDC(dc);
         if ok { Ok(()) } else { Err(crate::i18n::raw("Printing stopped").into()) }
     }
+}
+
+/// Run by the update helper: wait for the old copy (process `pid`) to close, then delete its file
+pub fn remove_old(path: &str, pid: &str) -> i32 {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+    let path = std::path::PathBuf::from(path);
+    // only ever this one file
+    if !path.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("Lamha.old.exe")).unwrap_or(false) { return 2; }
+    unsafe {
+        if let Ok(pid) = pid.parse::<u32>() {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() { WaitForSingleObject(h, 120_000); CloseHandle(h); }
+        }
+    }
+    for _ in 0..40 {
+        if std::fs::remove_file(&path).is_ok() || !path.exists() { return 0; }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    1
 }
