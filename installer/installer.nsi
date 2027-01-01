@@ -8,7 +8,7 @@ SetCompressorDictSize 64
 !include "x64.nsh"
 
 !define APPNAME "Lamha"
-!define APPVER "2.10.0"
+!define APPVER "2.11.0"
 !define SRC "..\dist"
 ; makensis -DWIN7 installer.nsi builds the Windows 7 installer from dist\Lamha-Win7.exe
 !ifdef WIN7
