@@ -8,7 +8,7 @@ SetCompressorDictSize 64
 !include "x64.nsh"
 
 !define APPNAME "Lamha"
-!define APPVER "2.9.3"
+!define APPVER "2.10.0"
 !define SRC "..\dist"
 ; makensis -DWIN7 installer.nsi builds the Windows 7 installer from dist\Lamha-Win7.exe
 !ifdef WIN7
@@ -35,7 +35,7 @@ VIAddVersionKey /LANG=1033 "CompanyName" "Saad Mahmoud"
 VIAddVersionKey /LANG=1033 "FileDescription" "Lamha Setup"
 VIAddVersionKey /LANG=1033 "FileVersion" "${APPVER}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${APPVER}"
-VIAddVersionKey /LANG=1033 "LegalCopyright" "(c) 2026 Saad Mahmoud"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "(c) 2026-2027 Saad Mahmoud"
 VIAddVersionKey /LANG=1033 "Comments" "Developer: Saad Mahmoud, simplemason.sm@gmail.com"
 
 !define MUI_ICON "..\assets\icon.ico"
