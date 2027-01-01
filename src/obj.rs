@@ -109,10 +109,30 @@ pub struct TextStyle {
     pub outline_color: Option<Rgba>, pub outline_w: f32,
     /// a frame around the text: a shape or a speech bubble
     pub frame: Option<ShapeKind>, pub frame_color: Rgba, pub frame_w: f32,
+    /// alignment, spacing, glow or shadow, two-colour letters, bubble tail side
+    pub fx: TextFx,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextFx {
+    /// 0 by the writing direction, 1 left, 2 centre, 3 right
+    pub align: u8,
+    /// extra space between letters (between words in Arabic), as a share of the size
+    pub letter: f32,
+    /// line height as a multiple of the normal one
+    pub line: f32,
+    /// 0 none, 1 glow around the letters, 2 soft shadow
+    pub effect: u8, pub effect_color: Rgba, pub effect_size: f32,
+    /// letters go from the text colour at the top to this colour at the bottom
+    pub gradient: Option<Rgba>,
+    /// speech bubble tail: 0 bottom left, 1 bottom right, 2 top left, 3 top right
+    pub tail: u8,
+}
+impl Default for TextFx {
+    fn default() -> Self { TextFx { align: 0, letter: 0.0, line: 1.0, effect: 0, effect_color: Rgba([255, 214, 0, 255]), effect_size: 0.25, gradient: None, tail: 0 } }
 }
 impl TextStyle {
     pub fn plain(size: f32, font: String, bold: bool, bg: Option<Rgba>, outline: bool) -> TextStyle {
-        TextStyle { size, font, bold, bg, outline, outline_color: None, outline_w: 0.12, frame: None, frame_color: Rgba::BLACK, frame_w: 3.0 }
+        TextStyle { size, font, bold, bg, outline, outline_color: None, outline_w: 0.12, frame: None, frame_color: Rgba::BLACK, frame_w: 3.0, fx: TextFx::default() }
     }
 }
 /// Frames offered around a text

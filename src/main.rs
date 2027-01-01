@@ -9,6 +9,7 @@ mod pdf;
 mod platform;
 mod print;
 mod help;
+mod pdf_read;
 mod render;
 mod selftest;
 mod text;
@@ -85,7 +86,7 @@ fn main() {
         return;
     }
     log(&format!("start Lamha {} on {}, args {:?}", update::VERSION_LABEL, platform::os_version(), &args[1..]));
-    let files: Vec<std::path::PathBuf> = args.iter().skip(1).map(std::path::PathBuf::from).filter(|p| p.exists() && app::is_image(p)).collect();
+    let files: Vec<std::path::PathBuf> = args.iter().skip(1).map(std::path::PathBuf::from).filter(|p| p.exists() && (app::is_image(p) || pdf_read::is_pdf(p))).collect();
     #[cfg(windows)]
     {
         // a second start hands its files to the running copy and exits
@@ -100,6 +101,8 @@ fn main() {
     if settings.start_with_windows { platform::set_autostart(true); }
     let shared = platform::Shared::new(settings);
     for f in &files {
+        // a PDF is read by the editor itself (it can have many pages)
+        if pdf_read::is_pdf(f) { shared.push(platform::Incoming { img: image::RgbaImage::new(0, 0), name: String::new(), path: Some(f.clone()), autosaved: false }); continue; }
         if let Ok(i) = image::open(f) { shared.push(platform::Incoming { img: i.to_rgba8(), name: f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), path: Some(f.clone()), autosaved: false }); }
     }
     log(&format!("settings loaded, start hidden: {}", hidden));

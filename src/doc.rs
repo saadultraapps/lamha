@@ -22,11 +22,16 @@ pub struct Document {
     pub rev: u64,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// set when this picture is a page of an opened PDF
+    pub pdf: Option<PdfOrigin>,
 }
+/// Where a page came from, so the pages can be saved back as one PDF with their own paper size
+#[derive(Clone, Debug)]
+pub struct PdfOrigin { pub file: PathBuf, pub group: u64, pub page: usize, pub pt_w: f32, pub pt_h: f32 }
 
 impl Document {
     pub fn new(img: RgbaImage, name: &str) -> Document {
-        Document { name: name.to_string(), source_path: None, saved_path: None, base: Arc::new(img), base_pm: None, objs: Vec::new(), next_num: 1, dirty: false, rev: 1, undo: Vec::new(), redo: Vec::new() }
+        Document { name: name.to_string(), source_path: None, saved_path: None, base: Arc::new(img), base_pm: None, objs: Vec::new(), next_num: 1, dirty: false, rev: 1, undo: Vec::new(), redo: Vec::new(), pdf: None }
     }
     pub fn w(&self) -> u32 { self.base.width() }
     pub fn h(&self) -> u32 { self.base.height() }

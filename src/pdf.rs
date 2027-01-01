@@ -4,6 +4,12 @@ use image::RgbaImage;
 use std::io::Write;
 
 pub fn write_pdf(path: &std::path::Path, pages: &[&RgbaImage]) -> std::io::Result<()> {
+    // 96 dpi screen pixels -> points
+    let sized: Vec<(&RgbaImage, f32, f32)> = pages.iter().map(|i| (*i, i.width() as f32 * 0.75, i.height() as f32 * 0.75)).collect();
+    write_pdf_sized(path, &sized)
+}
+/// Each page with its own size in points (1/72 inch)
+pub fn write_pdf_sized(path: &std::path::Path, pages: &[(&RgbaImage, f32, f32)]) -> std::io::Result<()> {
     let mut out: Vec<u8> = Vec::new();
     let mut offsets: Vec<usize> = Vec::new();
     out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -20,10 +26,9 @@ pub fn write_pdf(path: &std::path::Path, pages: &[&RgbaImage]) -> std::io::Resul
     obj(&mut out, &mut offsets, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
     let kids: Vec<String> = page_ids.iter().map(|i| format!("{} 0 R", i)).collect();
     obj(&mut out, &mut offsets, 2, format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), n).as_bytes());
-    for (i, img) in pages.iter().enumerate() {
+    for (i, (img, pw, ph)) in pages.iter().enumerate() {
         let (w, h) = img.dimensions();
-        // 96 dpi screen pixels -> points
-        let (pw, ph) = (w as f32 * 0.75, h as f32 * 0.75);
+        let (pw, ph) = (*pw, *ph);
         let pid = page_ids[i];
         obj(&mut out, &mut offsets, pid, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /XObject << /Im0 {} 0 R >> >> /Contents {} 0 R >>", pw, ph, pid + 2, pid + 1).as_bytes());
         let content = format!("q {:.2} 0 0 {:.2} 0 0 cm /Im0 Do Q", pw, ph);

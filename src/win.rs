@@ -481,6 +481,7 @@ unsafe extern "system" fn agent_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2));
                 for p in s.split('\n') {
                     let p = std::path::PathBuf::from(p);
+                    if crate::pdf_read::is_pdf(&p) { sh.push(Incoming { img: image::RgbaImage::new(0, 0), name: String::new(), path: Some(p.clone()), autosaved: false }); continue; }
                     if let Ok(i) = image::open(&p) { sh.push(Incoming { img: i.to_rgba8(), name: p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), path: Some(p.clone()), autosaved: false }); }
                 }
             }
@@ -1193,6 +1194,10 @@ unsafe fn printer_devmode(name: &str, s: &crate::print::PrintSettings, prompt: O
     d.Anonymous1.Anonymous1.dmCopies = s.copies.clamp(1, 999) as i16;
     d.dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COPIES;
     if s.gray { d.dmColor = DMCOLOR_MONOCHROME; d.dmFields |= DM_COLOR; }
+    // 1 one side, 2 turning on the long edge (upright pages), 3 on the short edge; sideways pages swap them
+    let long = if s.landscape { 3 } else { 2 }; let short = if s.landscape { 2 } else { 3 };
+    d.dmDuplex = match s.duplex { 1 => long, 2 => short, _ => 1 };
+    d.dmFields |= DM_DUPLEX;
     let mut out = buf.clone();
     let mode = DM_IN_BUFFER | DM_OUT_BUFFER | if prompt.is_some() { DM_IN_PROMPT } else { 0 };
     let r = DocumentPropertiesW(prompt.unwrap_or(std::ptr::null_mut()), hp, wn.as_ptr(), out.as_mut_ptr() as *mut DEVMODEW, buf.as_ptr() as *const DEVMODEW, mode);
@@ -1231,7 +1236,7 @@ pub fn print_pages(name: &str, s: &crate::print::PrintSettings, devmode: Option<
         let face = wz("Segoe UI");
         let font = CreateFontW(-font_h, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
         let mut ok = true;
-        for page in pages {
+        for (page_i, page) in pages.iter().enumerate() {
             if StartPage(dc) <= 0 { ok = false; break; }
             for pl in page {
                 let Some((px, iw, ih, cap)) = images.get(pl.image) else { continue };
@@ -1254,7 +1259,7 @@ pub fn print_pages(name: &str, s: &crate::print::PrintSettings, devmode: Option<
                 bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
                 // with a top-down picture, the source y counts from the top
                 StretchDIBits(dc, x0, y0, (x1 - x0).max(1), (y1 - y0).max(1), sx, *ih as i32 - sy - sh, sw, sh, bgr.as_ptr() as *const c_void, &bi, DIB_RGB_COLORS, SRCCOPY);
-                if s.captions && !cap.is_empty() {
+                if s.captions && s.size != crate::print::SizeMode::Poster && !cap.is_empty() {
                     let old = SelectObject(dc, font);
                     SetBkMode(dc, TRANSPARENT as i32);
                     let (cx0, _) = to_px(pl.cell.min.x, 0.0); let (cx1, cy1) = to_px(pl.cell.max.x, pl.cell.max.y);
@@ -1270,6 +1275,23 @@ pub fn print_pages(name: &str, s: &crate::print::PrintSettings, devmode: Option<
                     MoveToEx(dc, a0, b0, std::ptr::null_mut()); LineTo(dc, a1, b0); LineTo(dc, a1, b1); LineTo(dc, a0, b1); LineTo(dc, a0, b0);
                     SelectObject(dc, old); DeleteObject(pen);
                 }
+            }
+            if s.header_footer {
+                let old = SelectObject(dc, font);
+                SetBkMode(dc, TRANSPARENT as i32);
+                let (pw, ph) = s.page_mm();
+                let m = s.margin_mm.clamp(0.0, pw.min(ph) / 3.0);
+                let line = |t: &str, y_mm: f32, flags: u32| {
+                    let (x0, y0) = to_px(m, y_mm); let (x1, y1) = to_px(pw - m, y_mm + 5.0);
+                    let mut r = RECT { left: x0, top: y0, right: x1, bottom: y1 };
+                    let mut w: Vec<u16> = t.encode_utf16().collect();
+                    DrawTextW(dc, w.as_mut_ptr(), w.len() as i32, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                };
+                line(title, m, DT_LEFT);
+                line(&crate::platform::stamp()[..10], m, DT_RIGHT);
+                let pn = crate::i18n::raw("Page {} of {}").replacen("{}", &(page_i + 1).to_string(), 1).replacen("{}", &pages.len().to_string(), 1);
+                line(&pn, ph - m - 5.0, DT_CENTER);
+                SelectObject(dc, old);
             }
             if EndPage(dc) <= 0 { ok = false; break; }
         }

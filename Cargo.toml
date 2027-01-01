@@ -17,6 +17,8 @@ rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
+# reading PDF pages as pictures, to edit them (pure Rust, no extra DLL)
+hayro = { version = "0.10", default-features = false, features = ["embed-fonts"] }
 raw-window-handle = "0.6"
 # drawing with the processor only, for PCs where OpenGL does not work (Windows 7 without a graphics driver)
 egui_software_backend = { version = "=0.0.2", default-features = false, optional = true }
@@ -60,10 +62,4 @@ eframe = { version = "0.33", default-features = false, features = ["glow", "defa
 [profile.release.package.tiny-skia]
 opt-level = 3
 [profile.release.package.tiny-skia-path]
-opt-level = 3
-[profile.release.package.lamha]
-opt-level = 3
-[profile.release.package.epaint]
-opt-level = 3
-[profile.release.package.image]
 opt-level = 3

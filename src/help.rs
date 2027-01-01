@@ -43,6 +43,10 @@ pub const TOPICS: &[Topic] = &[
         ("Outline: a line around each letter. Leave it on Auto for a colour that stands out, or pick your own colour and thickness.", "الخط الخارجي: خط حول كل حرف. اتركه على تلقائي ليختار لوناً واضحاً، أو اختر لونه وسُمكه بنفسك."),
         ("Fill: a colour behind the text. The Fill strength slider makes it see-through.", "التعبئة: لون خلف النص، وشريط قوة التعبئة يجعلها شفافة."),
         ("Frame: put the text in a box, oval, speech bubble, cloud and other shapes, with its own colour and thickness.", "الإطار: ضع النص داخل مربع أو بيضاوي أو فقاعة كلام أو سحابة وأشكال أخرى، بلون وسُمك خاصين."),
+        ("Speech bubbles can have their tail at any of the four corners.", "فقاعات الكلام يمكن أن يكون ذيلها في أي زاوية من الزوايا الأربع."),
+        ("Alignment and spacing: left, centre or right for text with several lines, space between letters (between words in Arabic, so the letters stay joined) and between lines.", "المحاذاة والمسافات: يسار أو وسط أو يمين للنص متعدد الأسطر، والمسافة بين الحروف (بين الكلمات في العربي لتبقى الحروف متصلة) وبين الأسطر."),
+        ("Glow and shadow: a soft glow around the letters or a soft shadow under them, in any colour and size.", "التوهج والظل: توهج ناعم حول الحروف أو ظل ناعم تحتها، بأي لون وحجم."),
+        ("Colour gradient: the letters go from the text colour at the top to a second colour at the bottom.", "التدرج اللوني: تتدرج الحروف من لون النص في الأعلى إلى لون ثانٍ في الأسفل."),
         ("Double-click a text to change its words.", "اضغط مرتين على النص لتعديل كلماته."),
     ]},
     Topic { en: "Crop, rotate and canvas", ar: "القص والتدوير والكانفاس", lines: &[
@@ -88,6 +92,17 @@ pub const TOPICS: &[Topic] = &[
         ("Put 2 to 9 images on each page, side by side or one under another.", "ضع من 2 إلى 9 صور في كل صفحة، جنباً إلى جنب أو واحدة تحت الأخرى."),
         ("Choose the paper (A4, A3, A5, Letter, Legal), portrait or landscape, copies and margin.", "اختر الورق (A4 أو A3 أو A5 أو Letter أو Legal)، طولي أو عرضي، عدد النسخ والهامش."),
         ("Extras: the file name under each image, cutting lines, and black and white. Printer settings opens your printer's own options.", "إضافات: اسم الملف تحت كل صورة، خطوط القص، والأبيض والأسود. زر إعدادات الطابعة يفتح خيارات الطابعة نفسها."),
+        ("Poster on several pages: one image made big across pages across and down, with a strip repeated on each page to glue them together.", "ملصق على عدة صفحات: صورة واحدة مكبّرة على عدد من الصفحات بالعرض والطول، مع جزء متكرر في كل صفحة لتلصقها ببعض."),
+        ("The file name and date at the top, the page number at the bottom, and printing on both sides of the paper when your printer can.", "اسم الملف والتاريخ في الأعلى، ورقم الصفحة في الأسفل، والطباعة على وجهي الورقة إذا كانت طابعتك تدعم ذلك."),
+        ("Save as PDF keeps exactly the same pages in a PDF file, without a printer.", "حفظ كـ PDF يحفظ نفس الصفحات تماماً في ملف PDF بدون طابعة."),
+    ]},
+    Topic { en: "PDF files", ar: "ملفات PDF", lines: &[
+        ("Open a PDF (Ctrl+O, drag it onto the window, or open it with Lamha): every page opens as its own image.", "افتح ملف PDF (Ctrl+O، أو اسحبه إلى النافذة، أو افتحه بلمحة): تُفتح كل صفحة كصورة مستقلة."),
+        ("Edit any page with all the tools: hide a part, add arrows and text, or paste something over it.", "عدّل أي صفحة بكل الأدوات: أخفِ جزءاً، أو أضف أسهماً ونصاً، أو الصق شيئاً فوقها."),
+        ("Save (Ctrl+S) on any page puts all the open pages back into one PDF, in their order and at their own paper size, named with _edited. Save as lets you choose the name.", "الحفظ (Ctrl+S) من أي صفحة يعيد كل الصفحات المفتوحة في ملف PDF واحد، بترتيبها وبمقاس ورقها، باسم ينتهي بـ _edited. وحفظ باسم يتيح لك اختيار الاسم."),
+        ("Close a page's tab to leave that page out of the new PDF.", "أغلق تبويب أي صفحة لتستبعدها من ملف PDF الجديد."),
+        ("The saved PDF holds the pages as pictures, so its words can no longer be selected or searched.", "ملف PDF المحفوظ يحمل الصفحات كصور، فلا يمكن تحديد كلماته أو البحث فيها بعد الحفظ."),
+        ("Up to 100 pages open from one file. A PDF locked with a password cannot be opened.", "يُفتح حتى 100 صفحة من الملف الواحد. ملف PDF المحمي بكلمة مرور لا يمكن فتحه."),
     ]},
     Topic { en: "Keyboard shortcuts", ar: "اختصارات لوحة المفاتيح", lines: &[
         ("Esc, one step at a time: leave the current tool or selection, then close this image and show the next one, and with no image left hide Lamha next to the clock.", "Esc خطوة بخطوة: يخرج من الأداة أو التحديد الحالي، ثم يغلق الصورة الحالية ويعرض التالية، وإذا لم تبق صور يخفي لمحة بجوار الساعة."),

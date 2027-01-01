@@ -28,7 +28,7 @@ pub struct Style {
     pub color: Rgba, pub width: f32, pub dashed: bool, pub shadow: bool, pub opacity: f32,
     pub arrow: usize, pub shape: ShapeKind, pub fill: Option<Rgba>,
     pub text_size: f32, pub font: String, pub bold: bool, pub text_bg: Option<Rgba>, pub outline: bool,
-    pub outline_color: Option<Rgba>, pub outline_w: f32, pub text_frame: Option<ShapeKind>, pub frame_color: Rgba, pub frame_w: f32,
+    pub outline_color: Option<Rgba>, pub outline_w: f32, pub text_frame: Option<ShapeKind>, pub frame_color: Rgba, pub frame_w: f32, pub text_fx: TextFx,
     pub stamp_shape: StampShape, pub stamp_style: StampStyle, pub fmt: NumFmt, pub stamp_size: f32,
     pub blur: f32, pub pixel: f32, pub spot_dim: f32, pub spot_ellipse: bool, pub hl_color: Rgba, pub hl_width: f32, pub pen_width: f32,
 }
@@ -153,7 +153,7 @@ impl LamhaApp {
             shared, docs: Vec::new(), active: 0, tool: Tool::Select,
             st: Style {
                 color: Rgba::RED, width: 5.0, dashed: false, shadow: true, opacity: 1.0, arrow: 0, shape: ShapeKind::Rect, fill: None,
-                text_size: 32.0, font: text::default_font(), bold: true, text_bg: None, outline: false, outline_color: None, outline_w: 0.12, text_frame: None, frame_color: Rgba::BLACK, frame_w: 3.0,
+                text_size: 32.0, font: text::default_font(), bold: true, text_bg: None, outline: false, outline_color: None, outline_w: 0.12, text_frame: None, frame_color: Rgba::BLACK, frame_w: 3.0, text_fx: TextFx::default(),
                 stamp_shape: StampShape::Circle, stamp_style: StampStyle::Solid, fmt: NumFmt::Digits, stamp_size: 44.0,
                 blur: 10.0, pixel: 12.0, spot_dim: 0.6, spot_ellipse: false, hl_color: Rgba([255, 235, 59, 255]), hl_width: 22.0, pen_width: 5.0,
             },
@@ -250,10 +250,42 @@ impl LamhaApp {
         if matches!(self.tool, Tool::Crop | Tool::Perspective | Tool::RemoveColors | Tool::Rotate | Tool::Canvas) { self.tool = Tool::Select; }
     }
     pub fn open_path(&mut self, p: &Path) {
+        if crate::pdf_read::is_pdf(p) { self.open_pdf(p); return; }
         match image::open(p) {
             Ok(i) => { let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Image".into()); self.add_doc(i.to_rgba8(), &name, Some(p.to_path_buf())); }
             Err(e) => self.say(i18n::trf("Could not open {}: {}", &[&p.display(), &e])),
         }
+    }
+    /// Every page of a PDF opens as its own image; saving one of them saves them all back into one PDF
+    fn open_pdf(&mut self, p: &Path) {
+        match crate::pdf_read::read_pdf(p) {
+            Ok((pages, total)) => {
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "PDF".into());
+                let group = self.new_id();
+                let n = pages.len();
+                let first = self.docs.len();
+                for (i, pg) in pages.into_iter().enumerate() {
+                    let name = if n > 1 { format!("{} p{}", stem, i + 1) } else { stem.clone() };
+                    self.add_doc(pg.img, &name, Some(p.to_path_buf()));
+                    if let Some(d) = self.cur() { d.doc.pdf = Some(crate::doc::PdfOrigin { file: p.to_path_buf(), group, page: i, pt_w: pg.pt_w, pt_h: pg.pt_h }); }
+                }
+                // show the first page
+                if n > 0 { self.active = first; }
+                if total > n { self.say(i18n::trf("Opened the first {} of {} pages", &[&n, &total])); }
+                else if n > 1 { self.say(i18n::trf("Opened {} pages. Saving any page saves them all as one PDF.", &[&n])); }
+            }
+            Err(e) => self.say(i18n::trf("Could not open {}: {}", &[&p.display(), &e])),
+        }
+    }
+    /// Save all open pages of the PDF that this image came from, in page order, with their own paper sizes
+    fn save_pdf_group(&mut self, group: u64, path: &Path) -> Result<usize, String> {
+        let mut idx: Vec<usize> = (0..self.docs.len()).filter(|&i| self.docs[i].doc.pdf.as_ref().map(|o| o.group) == Some(group)).collect();
+        idx.sort_by_key(|&i| self.docs[i].doc.pdf.as_ref().map(|o| o.page).unwrap_or(0));
+        let imgs: Vec<(RgbaImage, f32, f32)> = idx.iter().map(|&i| { let d = &mut self.docs[i].doc; let o = d.pdf.clone().unwrap(); (d.flatten(), o.pt_w, o.pt_h) }).collect();
+        let sized: Vec<(&RgbaImage, f32, f32)> = imgs.iter().map(|(i, w, h)| (i, *w, *h)).collect();
+        crate::pdf::write_pdf_sized(path, &sized).map_err(|e| e.to_string())?;
+        for &i in &idx { let d = &mut self.docs[i].doc; d.saved_path = Some(path.to_path_buf()); d.dirty = false; }
+        Ok(idx.len())
     }
     fn say(&mut self, t: String) { self.toast = Some((t, Instant::now())); }
     fn new_id(&mut self) -> u64 { self.next_id += 1; self.next_id }
@@ -314,7 +346,7 @@ impl LamhaApp {
         self.sel = Some(id); self.tool = Tool::Select;
     }
     fn open_dialog(&mut self) {
-        if let Some(files) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"]).pick_files() {
+        if let Some(files) = rfd::FileDialog::new().add_filter(tr("Images and PDF"), &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff", "pdf"]).add_filter("PDF", &["pdf"]).pick_files() {
             for f in files { self.open_path(&f); }
         }
     }
@@ -339,14 +371,28 @@ impl LamhaApp {
         let s = self.shared.settings.lock().unwrap().clone();
         let Some(dv) = self.docs.get_mut(self.active) else { return };
         let path = if save_as {
-            let mut d = rfd::FileDialog::new().set_directory(&s.save_dir).set_file_name(format!("{}.{}", dv.doc.name, s.format))
+            let mut d = rfd::FileDialog::new().set_directory(&s.save_dir).set_file_name(format!("{}.{}", dv.doc.name, if dv.doc.pdf.is_some() { "pdf" } else { s.format.as_str() }))
                 .add_filter("PNG", &["png"]).add_filter("JPEG", &["jpg", "jpeg"]).add_filter("PDF", &["pdf"]).add_filter("BMP", &["bmp"]).add_filter("WebP", &["webp"]);
             if let Some(p) = &dv.doc.saved_path { if let Some(par) = p.parent() { d = d.set_directory(par); } }
             match d.save_file() { Some(p) => p, None => return }
-        } else if let Some(p) = &dv.doc.saved_path { p.clone() } else {
+        } else if let Some(p) = &dv.doc.saved_path { p.clone() } else if dv.doc.pdf.is_some() {
+            PathBuf::from("page.pdf")
+        } else {
             let name = if dv.doc.source_path.is_some() { format!("{}_edited", dv.doc.name) } else { dv.doc.name.clone() };
             unique_path(Path::new(&s.save_dir), &name, &s.format)
         };
+        // a page of an opened PDF saved as PDF: all its pages go back into one file
+        if let (Some(o), true) = (dv.doc.pdf.clone(), crate::pdf_read::is_pdf(&path)) {
+            let path = if !save_as && dv.doc.saved_path.is_none() {
+                let stem = o.file.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                unique_path(o.file.parent().unwrap_or(Path::new(&s.save_dir)), &format!("{}_edited", stem), "pdf")
+            } else { path };
+            match self.save_pdf_group(o.group, &path) {
+                Ok(n) => { crate::config::recent_add(&path); self.after_save(path, n.max(1)); }
+                Err(e) => self.say(i18n::trf("Could not save: {}", &[&e])),
+            }
+            return;
+        }
         let img = dv.doc.flatten();
         match save_image(&img, &path, s.jpg_quality) {
             Ok(()) => {
@@ -363,10 +409,10 @@ impl LamhaApp {
         let fmt = self.sa_format.clone(); let dir = PathBuf::from(&self.sa_dir); let q = self.shared.settings.lock().unwrap().jpg_quality;
         let _ = std::fs::create_dir_all(&dir);
         if fmt == "pdf" && self.sa_one_pdf {
-            let imgs: Vec<RgbaImage> = self.docs.iter_mut().map(|d| d.doc.flatten()).collect();
-            let refs: Vec<&RgbaImage> = imgs.iter().collect();
+            let imgs: Vec<(RgbaImage, f32, f32)> = self.docs.iter_mut().map(|d| { let i = d.doc.flatten(); let (w, h) = d.doc.pdf.as_ref().map(|o| (o.pt_w, o.pt_h)).unwrap_or((i.width() as f32 * 0.75, i.height() as f32 * 0.75)); (i, w, h) }).collect();
+            let refs: Vec<(&RgbaImage, f32, f32)> = imgs.iter().map(|(i, w, h)| (i, *w, *h)).collect();
             let p = unique_path(&dir, &format!("Lamha_{}", platform::stamp()), "pdf");
-            match crate::pdf::write_pdf(&p, &refs) {
+            match crate::pdf::write_pdf_sized(&p, &refs) {
                 Ok(()) => { for d in self.docs.iter_mut() { d.doc.dirty = false; } crate::config::recent_add(&p); let n = refs.len(); self.after_save(p, n.max(2)); }
                 Err(e) => self.say(i18n::trf("Could not save: {}", &[&e])),
             }
@@ -402,7 +448,7 @@ impl LamhaApp {
     fn st_clone(&self) -> Style {
         let s = &self.st;
         Style { color: s.color, width: s.width, dashed: s.dashed, shadow: s.shadow, opacity: s.opacity, arrow: s.arrow, shape: s.shape, fill: s.fill,
-            text_size: s.text_size, font: s.font.clone(), bold: s.bold, text_bg: s.text_bg, outline: s.outline, outline_color: s.outline_color, outline_w: s.outline_w, text_frame: s.text_frame, frame_color: s.frame_color, frame_w: s.frame_w, stamp_shape: s.stamp_shape, stamp_style: s.stamp_style,
+            text_size: s.text_size, font: s.font.clone(), bold: s.bold, text_bg: s.text_bg, outline: s.outline, outline_color: s.outline_color, outline_w: s.outline_w, text_frame: s.text_frame, frame_color: s.frame_color, frame_w: s.frame_w, text_fx: s.text_fx, stamp_shape: s.stamp_shape, stamp_style: s.stamp_style,
             fmt: s.fmt, stamp_size: s.stamp_size, blur: s.blur, pixel: s.pixel, spot_dim: s.spot_dim, spot_ellipse: s.spot_ellipse, hl_color: s.hl_color, hl_width: s.hl_width, pen_width: s.pen_width }
     }
     /// Load the selected object's look into the panel
@@ -413,7 +459,7 @@ impl LamhaApp {
             Kind::Pen { .. } => { self.st.color = o.color; self.st.pen_width = o.width; }
             Kind::Arrow { style, .. } => { self.st.color = o.color; self.st.width = o.width; if let Some(i) = ARROW_PRESETS.iter().position(|(_, s)| s == style) { self.st.arrow = i; } }
             Kind::Shape { shape, fill, .. } => { self.st.color = o.color; self.st.width = o.width; self.st.shape = *shape; self.st.fill = *fill; }
-            Kind::Text { style, .. } => { self.st.color = o.color; self.st.text_size = style.size; self.st.font = style.font.clone(); self.st.bold = style.bold; self.st.text_bg = style.bg; self.st.outline = style.outline; self.st.outline_color = style.outline_color; self.st.outline_w = style.outline_w; self.st.text_frame = style.frame; self.st.frame_color = style.frame_color; self.st.frame_w = style.frame_w; }
+            Kind::Text { style, .. } => { self.st.color = o.color; self.st.text_size = style.size; self.st.font = style.font.clone(); self.st.bold = style.bold; self.st.text_bg = style.bg; self.st.outline = style.outline; self.st.outline_color = style.outline_color; self.st.outline_w = style.outline_w; self.st.text_frame = style.frame; self.st.frame_color = style.frame_color; self.st.frame_w = style.frame_w; self.st.text_fx = style.fx; }
             Kind::Stamp { shape, style, fmt, size, .. } => { self.st.color = o.color; self.st.stamp_shape = *shape; self.st.stamp_style = *style; self.st.fmt = *fmt; self.st.stamp_size = *size; }
             Kind::Blur { strength, pixelate, .. } => { if *pixelate { self.st.pixel = *strength } else { self.st.blur = *strength } }
             Kind::Spotlight { dim, ellipse, .. } => { self.st.spot_dim = *dim; self.st.spot_ellipse = *ellipse; }
@@ -487,6 +533,7 @@ impl LamhaApp {
     fn drain_incoming(&mut self) {
         let items: Vec<Incoming> = std::mem::take(&mut *self.shared.queue.lock().unwrap());
         for i in items {
+            if i.img.width() == 0 { if let Some(p) = &i.path { self.open_path(p); } continue; }
             if i.autosaved { self.add_doc(i.img, &i.name, None); if let Some(d) = self.cur() { d.doc.saved_path = i.path; } }
             else { self.add_doc(i.img, &i.name, i.path); }
         }
@@ -554,7 +601,7 @@ impl LamhaApp {
         self.drain_incoming();
         // dropped files
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        for p in dropped { if is_image(&p) { self.open_path(&p); } }
+        for p in dropped { if is_image(&p) || crate::pdf_read::is_pdf(&p) { self.open_path(&p); } }
         // closing: keep running in the tray
         if ctx.input(|i| i.viewport().close_requested()) && !self.shared.quit.load(std::sync::atomic::Ordering::SeqCst) {
             let tray = cfg!(windows) && self.shared.settings.lock().unwrap().close_to_tray;
@@ -1304,7 +1351,7 @@ impl LamhaApp {
             // fill behind the text, see-through if wanted
             ui::section(ui, tr("Fill"), &p);
             let mut bg = self.st.text_bg;
-            ui::row(ui, |ui| {
+            ui::row_wrapped(ui, |ui| {
                 if ui.add(egui::Button::new(tr("None")).selected(bg.is_none())).clicked() { bg = None; }
                 if ui.add(egui::Button::new(tr("White")).selected(bg.map(|b| [b.0[0], b.0[1], b.0[2]]) == Some([255, 255, 255]))).clicked() { bg = Some(Rgba([255, 255, 255, bg.map(|b| b.0[3]).unwrap_or(255)])); }
                 if ui.add(egui::Button::new(tr("Yellow")).selected(bg.map(|b| [b.0[0], b.0[1], b.0[2]]) == Some([255, 204, 0]))).clicked() { bg = Some(Rgba([255, 204, 0, bg.map(|b| b.0[3]).unwrap_or(255)])); }
@@ -1320,7 +1367,7 @@ impl LamhaApp {
             ui::section(ui, tr("Frame"), &p);
             let mut frame = self.st.text_frame; let mut fc = self.st.frame_color; let mut fw = self.st.frame_w;
             let mut c5 = false;
-            ui.horizontal_wrapped(|ui| {
+            ui::row_wrapped(ui, |ui| {
                 if ui.add(egui::Button::new(tr("None")).selected(frame.is_none())).clicked() { frame = None; c5 = true; }
                 for k in TEXT_FRAMES {
                     let name = match k { ShapeKind::Rect => "Box", ShapeKind::RoundRect => "Rounded box", ShapeKind::Ellipse => "Oval", ShapeKind::Bubble => "Speech bubble", ShapeKind::RoundBubble => "Round speech bubble", ShapeKind::Cloud => "Thought cloud", ShapeKind::Hexagon => "Hexagon", _ => "Slanted box" };
@@ -1328,19 +1375,56 @@ impl LamhaApp {
                 }
             });
             if frame.is_some() {
-                ui::row(ui, |ui| {
+                ui::row_wrapped(ui, |ui| {
                     ui.label(tr("Frame colour"));
                     let mut c = rgba_c32(fc);
                     if ui.color_edit_button_srgba(&mut c).changed() { fc = c32_rgba(c); c5 = true; }
                 });
                 if ui::slider(ui, tr("Frame thickness"), &mut fw, 0.0..=20.0) { c5 = true; }
+                if matches!(frame, Some(ShapeKind::Bubble) | Some(ShapeKind::RoundBubble)) {
+                    ui.label(tr("Tail side"));
+                    let mut t = self.st.text_fx.tail;
+                    if ui::seg(ui, &mut t, &[(0u8, tr("Bottom left")), (1, tr("Bottom right")), (2, tr("Top left")), (3, tr("Top right"))]) { self.st.text_fx.tail = t; c5 = true; }
+                }
             }
+            // alignment and spacing
+            let mut fx = self.st.text_fx;
+            ui::section(ui, tr("Alignment and spacing"), &p);
+            ui::seg(ui, &mut fx.align, &[(0u8, tr("Auto")), (1, tr("Left")), (2, tr("Centre")), (3, tr("Right"))]);
+            let mut lp = fx.letter * 100.0;
+            if ui::slider(ui, tr("Letters (%)"), &mut lp, -5.0..=60.0) { fx.letter = lp / 100.0; }
+            let mut ln = fx.line * 100.0;
+            if ui::slider(ui, tr("Lines (%)"), &mut ln, 70.0..=250.0) { fx.line = ln / 100.0; }
+            // glow or soft coloured shadow
+            ui::section(ui, tr("Glow and shadow"), &p);
+            ui::seg(ui, &mut fx.effect, &[(0u8, tr("None")), (1, tr("Glow")), (2, tr("Shadow"))]);
+            if fx.effect > 0 {
+                ui::row_wrapped(ui, |ui| {
+                    ui.label(tr("Colour"));
+                    let mut c = rgba_c32(fx.effect_color);
+                    if ui.color_edit_button_srgba(&mut c).changed() { fx.effect_color = c32_rgba(c); }
+                });
+                let mut es = fx.effect_size * 100.0;
+                if ui::slider(ui, tr("Size (%)"), &mut es, 5.0..=80.0) { fx.effect_size = es / 100.0; }
+            }
+            // two-colour letters
+            ui::section(ui, tr("Colour gradient"), &p);
+            let mut g = fx.gradient.is_some();
+            ui::row_wrapped(ui, |ui| {
+                if ui.checkbox(&mut g, tr("From the text colour to")).changed() { fx.gradient = if g { Some(Rgba([255, 59, 48, 255])) } else { None }; }
+                if let Some(gc) = fx.gradient {
+                    let mut c = rgba_c32(gc);
+                    if ui.color_edit_button_srgba(&mut c).changed() { fx.gradient = Some(c32_rgba(c)); }
+                }
+            });
+            if fx != self.st.text_fx { fx.tail = self.st.text_fx.tail; self.st.text_fx = fx; c5 = true; }
+            let fx = self.st.text_fx;
             if font != self.st.font || c1 || c2 || c3 || c4 || c5 || bg != self.st.text_bg {
                 self.st.font = font.clone(); self.st.text_size = size; self.st.bold = bold; self.st.outline = outline; self.st.text_bg = bg;
                 self.st.outline_color = oc; self.st.outline_w = ow; self.st.text_frame = frame; self.st.frame_color = fc; self.st.frame_w = fw;
                 apply!(move |o: &mut Obj, _s: &Style| { if let Kind::Text { style, .. } = &mut o.kind {
                     style.font = font.clone(); style.size = size; style.bold = bold; style.outline = outline; style.bg = bg;
-                    style.outline_color = oc; style.outline_w = ow; style.frame = frame; style.frame_color = fc; style.frame_w = fw;
+                    style.outline_color = oc; style.outline_w = ow; style.frame = frame; style.frame_color = fc; style.frame_w = fw; style.fx = fx;
                 } });
             }
             if let Some(id) = self.sel.or(self.editing) {
@@ -2402,7 +2486,7 @@ impl LamhaApp {
                 if let Some(id) = self.hit(p, zoom) { if matches!(self.obj(id).map(|o| &o.kind), Some(Kind::Text { .. })) { self.sel = Some(id); self.editing = Some(id); self.docs[ai].doc.checkpoint(); self.load_style_from_sel(); return; } }
                 let id = self.new_id();
                 let st = &self.st;
-                let style = TextStyle { size: st.text_size, font: st.font.clone(), bold: st.bold, bg: st.text_bg, outline: st.outline, outline_color: st.outline_color, outline_w: st.outline_w, frame: st.text_frame, frame_color: st.frame_color, frame_w: st.frame_w };
+                let style = TextStyle { size: st.text_size, font: st.font.clone(), bold: st.bold, bg: st.text_bg, outline: st.outline, outline_color: st.outline_color, outline_w: st.outline_w, frame: st.text_frame, frame_color: st.frame_color, frame_w: st.frame_w, fx: st.text_fx };
                 let o = Obj { id, kind: Kind::Text { pos: pos2(p.x, p.y - st.text_size * 0.6), text: String::new(), style }, color: st.color, width: 1.0, dashed: false, shadow: st.shadow && st.text_bg.is_none(), opacity: st.opacity, rot: 0.0 };
                 let d = &mut self.docs[ai].doc;
                 d.checkpoint(); d.objs.push(o); d.touch();
@@ -3065,7 +3149,9 @@ fn apply_handle(o: &mut Obj, orig: &Obj, h: Handle, p: Pos2, shift: bool) {
 /// One object drawn alone on a layer just big enough for it (in document pixels), and where that layer goes
 fn live_layer(o: &Obj, doc_w: f32, doc_h: f32) -> Option<(Pixmap, Rect)> {
     let bb = o.bbox(render::text_size(o));
-    let half = bb.size().length() / 2.0 + o.width * 2.0 + 24.0;
+    // room for a text's glow or shadow too
+    let glow = if let Kind::Text { style, .. } = &o.kind { if style.fx.effect > 0 { style.size * style.fx.effect_size * 3.0 + style.size * 0.1 } else { 0.0 } } else { 0.0 };
+    let half = bb.size().length() / 2.0 + o.width * 2.0 + 24.0 + glow;
     let area = Rect::from_center_size(bb.center(), Vec2::splat(half * 2.0)).intersect(Rect::from_min_size(Pos2::ZERO, vec2(doc_w, doc_h)));
     if area.width() < 1.0 || area.height() < 1.0 { return None; }
     let (x0, y0) = (area.min.x.floor(), area.min.y.floor());
@@ -3123,6 +3209,7 @@ impl LamhaApp {
         let list = self.print_list();
         let mut s = self.print_last.clone();
         let mut do_print = false;
+        let mut do_pdf = false;
         let mut settings_window = false;
         let screen = ctx.content_rect();
         // fit a small window too: the options scroll and the preview shrinks
@@ -3172,14 +3259,24 @@ impl LamhaApp {
                             ui.label(tr("Margin (mm)"));
                             ui.add(egui::DragValue::new(&mut s.margin_mm).range(0.0..=40.0).speed(0.5));
                         });
+                        let poster = s.size == SizeMode::Poster;
+                        if !poster {
                         ui::section(ui, tr("Images on each page"), &p);
                         ui::seg(ui, &mut s.per_page, &[(1u32, "1"), (2, "2"), (3, "3"), (4, "4"), (6, "6"), (8, "8"), (9, "9")]);
                         if matches!(s.per_page, 2 | 3) { ui::seg(ui, &mut s.side_by_side, &[(true, tr("Side by side")), (false, tr("One under another"))]); }
                         if s.per_page > 1 {
                             ui::row(ui, |ui| { ui.label(tr("Space between (mm)")); ui.add(egui::DragValue::new(&mut s.gap_mm).range(0.0..=30.0).speed(0.5)); });
                         }
+                        }
                         ui::section(ui, tr("Image size"), &p);
-                        ui::seg(ui, &mut s.size, &[(SizeMode::Fit, tr("Fit")), (SizeMode::Fill, tr("Fill (cut edges)")), (SizeMode::HalfPage, tr("Half page")), (SizeMode::QuarterPage, tr("Quarter page")), (SizeMode::Actual, tr("Actual size")), (SizeMode::Custom, tr("Custom"))]);
+                        ui::seg(ui, &mut s.size, &[(SizeMode::Fit, tr("Fit")), (SizeMode::Fill, tr("Fill (cut edges)")), (SizeMode::HalfPage, tr("Half page")), (SizeMode::QuarterPage, tr("Quarter page")), (SizeMode::Actual, tr("Actual size")), (SizeMode::Custom, tr("Custom")), (SizeMode::Poster, tr("Poster on several pages"))]);
+                        if s.size == SizeMode::Poster {
+                            ui::row(ui, |ui| {
+                                ui.label(tr("Pages across")); ui.add(egui::DragValue::new(&mut s.poster_cols).range(1..=10));
+                                ui.label(tr("Pages down")); ui.add(egui::DragValue::new(&mut s.poster_rows).range(1..=10));
+                            });
+                            ui::row(ui, |ui| { ui.label(tr("Overlap for gluing (mm)")); ui.add(egui::DragValue::new(&mut s.poster_overlap_mm).range(0.0..=30.0).speed(0.5)); });
+                        }
                         if s.size == SizeMode::Custom {
                             ui::row(ui, |ui| {
                                 ui.label(tr("Width (cm)")); ui.add(egui::DragValue::new(&mut s.custom_w_cm).range(1.0..=100.0).speed(0.1));
@@ -3190,6 +3287,9 @@ impl LamhaApp {
                         ui::check(ui, &mut s.captions, tr("File name under each image"));
                         ui::check(ui, &mut s.cut_lines, tr("Cutting lines around each image"));
                         ui::check(ui, &mut s.gray, tr("Black and white"));
+                        ui::check(ui, &mut s.header_footer, tr("File name and date at the top, page number at the bottom"));
+                        ui.label(tr("Sides of the paper"));
+                        ui::seg(ui, &mut s.duplex, &[(0u8, tr("One side")), (1, tr("Both sides, long edge")), (2, tr("Both sides, short edge"))]);
                     }));
                 });
                 ui.separator();
@@ -3216,11 +3316,18 @@ impl LamhaApp {
                             let tint = if s.gray { Color32::from_gray(255) } else { Color32::WHITE };
                             painter.image(t.id(), Rect::from_min_max(mm(pl.dest.min), mm(pl.dest.max)), pl.src, tint);
                             if s.cut_lines { painter.rect_stroke(Rect::from_min_max(mm(pl.cell.min), mm(pl.cell.max)), 0.0, Stroke::new(1.0_f32, Color32::from_gray(170)), StrokeKind::Inside); }
-                            if s.captions {
+                            if s.captions && s.size != SizeMode::Poster {
                                 let name = self.docs.get(doc_i).map(|d| d.doc.name.clone()).unwrap_or_default();
                                 painter.text(pos2((mm(pl.cell.min).x + mm(pl.cell.max).x) / 2.0, mm(pl.cell.max).y - 2.0), Align2::CENTER_BOTTOM, name, FontId::proportional(9.0), Color32::from_gray(80));
                             }
                         }
+                    }
+                    if s.header_footer {
+                        let m = s.margin_mm;
+                        let t = if list.len() == 1 { self.docs.get(list[0]).map(|d| d.doc.name.clone()).unwrap_or_default() } else { "Lamha".into() };
+                        painter.text(mm(pos2(m, m)), Align2::LEFT_TOP, t, FontId::proportional(8.0), Color32::from_gray(90));
+                        painter.text(mm(pos2(pw - m, m)), Align2::RIGHT_TOP, &platform::stamp()[..10], FontId::proportional(8.0), Color32::from_gray(90));
+                        painter.text(mm(pos2(pw / 2.0, ph - m)), Align2::CENTER_BOTTOM, format!("{} / {}", pu.page + 1, pages.len().max(1)), FontId::proportional(8.0), Color32::from_gray(90));
                     }
                     ui.horizontal(|ui| {
                         let total = pages.len().max(1);
@@ -3235,6 +3342,7 @@ impl LamhaApp {
             ui::row(ui, |ui| {
                 let can = !list.is_empty() && !self.print.as_ref().map(|p| p.printers.is_empty()).unwrap_or(true);
                 if ui.add_enabled(can, egui::Button::new(egui::RichText::new(tr("Print")).color(Color32::WHITE)).fill(p.accent).min_size(vec2(110.0, 30.0))).clicked() { do_print = true; }
+                if ui.add_enabled(!list.is_empty(), egui::Button::image_and_text(self.icon("i_saveas", 16.0), tr("Save as PDF")).min_size(vec2(0.0, 30.0))).on_hover_text(tr("The same pages, as a PDF file")).clicked() { do_pdf = true; }
                 if ui::button(ui, tr("Cancel")).clicked() { *close = true; }
             });
         });
@@ -3249,6 +3357,31 @@ impl LamhaApp {
                         if let Some(i) = PAPERS.iter().position(|p| p.3 == paper) { self.print_last.paper = i; }
                     }
                 }
+            }
+        }
+        if do_pdf {
+            let s_dir = self.shared.settings.lock().unwrap().save_dir.clone();
+            let base = if list.len() == 1 { self.docs[list[0]].doc.name.clone() } else { format!("Lamha_{}", platform::stamp()) };
+            if let Some(path) = rfd::FileDialog::new().set_directory(&s_dir).set_file_name(format!("{}_print.pdf", base)).add_filter("PDF", &["pdf"]).save_file() {
+                let imgs: Vec<(RgbaImage, String)> = list.iter().map(|&i| { let d = &mut self.docs[i]; (d.doc.flatten(), d.doc.name.clone()) }).collect();
+                let sh = self.shared.clone();
+                let s2 = s.clone();
+                std::thread::spawn(move || {
+                    let refs: Vec<(&RgbaImage, String)> = imgs.iter().map(|(i, n)| (i, n.clone())).collect();
+                    let sizes: Vec<(u32, u32)> = imgs.iter().map(|(i, _)| i.dimensions()).collect();
+                    let pages = crate::print::layout(&s2, &sizes);
+                    let title = if refs.len() == 1 { refs[0].1.clone() } else { "Lamha".to_string() };
+                    let date = platform::stamp()[..10].to_string();
+                    let (pw, ph) = s2.page_mm();
+                    let total = pages.len();
+                    let drawn: Vec<RgbaImage> = pages.iter().enumerate().map(|(i, pg)| crate::print::render_page(&s2, pg, &refs, 200.0, i + 1, total, &title, &date)).collect();
+                    let sized: Vec<(&RgbaImage, f32, f32)> = drawn.iter().map(|d| (d, pw / 25.4 * 72.0, ph / 25.4 * 72.0)).collect();
+                    match crate::pdf::write_pdf_sized(&path, &sized) {
+                        Ok(()) => { crate::config::recent_add(&path); sh.toast(i18n::trf("Saved {} pages as PDF", &[&total])); platform::reveal_file(&path); }
+                        Err(e) => sh.toast(i18n::trf("Could not save: {}", &[&e])),
+                    }
+                });
+                *close = true;
             }
         }
         if do_print {

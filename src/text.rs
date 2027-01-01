@@ -93,7 +93,9 @@ impl ttf_parser::OutlineBuilder for OutlineSink<'_> {
 
 /// Lay out multi-line text. Origin is the top-left of the text block; each line is aligned
 /// to the right when the paragraph is right-to-left.
-pub fn layout(text: &str, font: &str, bold: bool, size: f32) -> Layout {
+pub fn layout(text: &str, font: &str, bold: bool, size: f32) -> Layout { layout_fx(text, font, bold, size, 0, 0.0, 1.0) }
+/// `align`: 0 by direction, 1 left, 2 centre, 3 right; `letter`: extra space per letter as a share of the size; `line`: line height multiple
+pub fn layout_fx(text: &str, font: &str, bold: bool, size: f32, align: u8, letter: f32, line: f32) -> Layout {
     let files = faces_for(font, bold);
     let faces: Vec<rustybuzz::Face> = files.iter().filter_map(|f| rustybuzz::Face::from_slice(&f.data, 0)).collect();
     if faces.is_empty() { return Layout { path: None, width: size, height: size, line_height: size }; }
@@ -102,10 +104,13 @@ pub fn layout(text: &str, font: &str, bold: bool, size: f32) -> Layout {
     let s = size / upem;
     let asc = main.ascender() as f32 * s;
     let desc = main.descender() as f32 * s;
-    let line_h = (asc - desc + main.line_gap() as f32 * s).max(size * 1.1);
+    let line_h = (asc - desc + main.line_gap() as f32 * s).max(size * 1.1) * line.clamp(0.5, 4.0);
+    let extra = letter * size;
+    // joined Arabic letters must stay joined: there the space goes between words only
+    let spaced = |rtl_run: bool, ch: Option<char>| if extra == 0.0 { 0.0 } else if !rtl_run || ch.map(|c| c.is_whitespace()).unwrap_or(false) { extra } else { 0.0 };
     let rtl = is_rtl(text);
     // shape all lines first to know the block width
-    let mut lines: Vec<Vec<(usize, rustybuzz::GlyphBuffer, f32)>> = Vec::new();
+    let mut lines: Vec<Vec<(usize, rustybuzz::GlyphBuffer, f32, bool, String)>> = Vec::new();
     let mut widths = Vec::new();
     for line in text.split('\n') {
         let mut runs = Vec::new();
@@ -125,9 +130,9 @@ pub fn layout(text: &str, font: &str, bold: bool, size: f32) -> Layout {
                 buf.set_direction(if lvl.is_rtl() { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
                 let gb = rustybuzz::shape(face, &[], buf);
                 let fs = size / face.units_per_em() as f32;
-                let adv: f32 = gb.glyph_positions().iter().map(|p| p.x_advance as f32 * fs).sum();
+                let adv: f32 = gb.glyph_positions().iter().zip(gb.glyph_infos()).map(|(p, gi)| p.x_advance as f32 * fs + spaced(lvl.is_rtl(), seg.get(gi.cluster as usize..).and_then(|t| t.chars().next()))).sum();
                 w += adv;
-                runs.push((fi, gb, fs));
+                runs.push((fi, gb, fs, lvl.is_rtl(), seg.to_string()));
             }
         }
         widths.push(w);
@@ -137,15 +142,16 @@ pub fn layout(text: &str, font: &str, bold: bool, size: f32) -> Layout {
     let mut pb = PathBuilder::new();
     for (li, runs) in lines.iter().enumerate() {
         let base_y = li as f32 * line_h + asc + (line_h - (asc - desc)) / 2.0;
-        let mut x = if rtl { block_w - widths[li] } else { 0.0 };
-        for (fi, gb, fs) in runs {
+        let free = block_w - widths[li];
+        let mut x = match align { 1 => 0.0, 2 => free / 2.0, 3 => free, _ => if rtl { free } else { 0.0 } };
+        for (fi, gb, fs, run_rtl, seg) in runs {
             let face = &faces[*fi];
             for (gi, gp) in gb.glyph_infos().iter().zip(gb.glyph_positions()) {
                 let gx = x + gp.x_offset as f32 * fs;
                 let gy = base_y - gp.y_offset as f32 * fs;
                 let mut sink = OutlineSink { pb: &mut pb, x: gx, y: gy, s: *fs };
                 face.outline_glyph(ttf_parser::GlyphId(gi.glyph_id as u16), &mut sink);
-                x += gp.x_advance as f32 * fs;
+                x += gp.x_advance as f32 * fs + spaced(*run_rtl, seg.get(gi.cluster as usize..).and_then(|t| t.chars().next()));
             }
         }
     }

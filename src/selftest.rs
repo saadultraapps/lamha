@@ -60,6 +60,37 @@ pub fn run(dir: &Path, input: Option<&Path>) -> Result<(), String> {
             let x = if i % 2 == 0 { 320.0 } else { 20.0 } + (i % 4) as f32 * 340.0; let y = 60.0 + (i / 4) as f32 * 230.0;
             tb.objs.push(Obj { id: n, kind: Kind::Text { pos: pos2(x, y), text: if i % 2 == 0 { "مرحبا لمحة".into() } else { "Hello Lamha".into() }, style: st }, color: Rgba([20, 20, 20, 255]), width: 1.0, dashed: false, shadow: false, opacity: 1.0, rot: 0.0 });
         }
+        // alignment, spacing, glow, shadow, gradient, tails
+        let mut fxs = Document::new(image::RgbaImage::from_pixel(1400, 700, image::Rgba([40, 44, 60, 255])), "fx");
+        let items: Vec<(TextFx, Option<ShapeKind>, &str)> = vec![
+            (TextFx { effect: 1, ..Default::default() }, None, "Glow توهج"),
+            (TextFx { effect: 2, effect_color: Rgba([0, 200, 255, 255]), ..Default::default() }, None, "Shadow ظل"),
+            (TextFx { gradient: Some(Rgba([255, 59, 48, 255])), ..Default::default() }, None, "Gradient تدرج"),
+            (TextFx { letter: 0.3, ..Default::default() }, None, "Spaced out"),
+            (TextFx { align: 2, line: 1.6, ..Default::default() }, None, "سطر أول\nالثاني في الوسط أطول"),
+            (TextFx { tail: 1, ..Default::default() }, Some(ShapeKind::Bubble), "Tail right"),
+            (TextFx { tail: 2, ..Default::default() }, Some(ShapeKind::Bubble), "Tail top left"),
+            (TextFx { tail: 3, ..Default::default() }, Some(ShapeKind::RoundBubble), "Top right"),
+        ];
+        for (i, (fx, fr, t)) in items.into_iter().enumerate() {
+            let mut st = TextStyle::plain(40.0, font.clone(), true, fr.map(|_| Rgba::WHITE), false);
+            st.fx = fx; st.frame = fr; st.frame_color = Rgba([0, 122, 255, 255]); st.frame_w = 4.0;
+            let col = if fr.is_some() { Rgba([20, 20, 20, 255]) } else { Rgba([255, 255, 255, 255]) };
+            let rtl = crate::text::is_rtl(t);
+            let x = 60.0 + (i % 3) as f32 * 450.0 + if rtl { 380.0 } else { 0.0 }; let y = 50.0 + (i / 3) as f32 * 220.0;
+            fxs.objs.push(Obj { id: 500 + i as u64, kind: Kind::Text { pos: pos2(x, y), text: t.replace("\\n", "\n"), style: st }, color: col, width: 1.0, dashed: false, shadow: false, opacity: 1.0, rot: 0.0 });
+        }
+        fxs.flatten().save(dir.join("text_fx.png")).map_err(|e| e.to_string())?;
+        // printing to a picture: 4 per page with names, cut lines and header; and a 2 x 2 poster
+        let a1 = fxs.flatten(); let a2 = tb.flatten();
+        let imgs: Vec<(&image::RgbaImage, String)> = vec![(&a1, "effects".into()), (&a2, "frames".into()), (&a1, "again".into())];
+        let sizes: Vec<(u32, u32)> = imgs.iter().map(|(i, _)| i.dimensions()).collect();
+        let s = crate::print::PrintSettings { per_page: 4, captions: true, cut_lines: true, header_footer: true, ..Default::default() };
+        let pages = crate::print::layout(&s, &sizes);
+        crate::print::render_page(&s, &pages[0], &imgs, 60.0, 1, pages.len(), "Lamha test", "2027-01-01").save(dir.join("print_page.png")).map_err(|e| e.to_string())?;
+        let sp = crate::print::PrintSettings { size: crate::print::SizeMode::Poster, landscape: true, ..Default::default() };
+        let pp = crate::print::layout(&sp, &sizes[..1]);
+        for (i, pg) in pp.iter().enumerate() { crate::print::render_page(&sp, pg, &imgs, 40.0, i + 1, pp.len(), "", "").save(dir.join(format!("poster_{}.png", i))).map_err(|e| e.to_string())?; }
         tb.flatten().save(dir.join("text_frames.png")).map_err(|e| e.to_string())?;
     }
     let flat = d.flatten();

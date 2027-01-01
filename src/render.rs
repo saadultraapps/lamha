@@ -32,21 +32,22 @@ fn color(c: Rgba, opacity: f32) -> Color { Color::from_rgba8(c.0[0], c.0[1], c.0
 fn paint(c: Rgba, opacity: f32) -> Paint<'static> { let mut p = Paint::default(); p.set_color(color(c, opacity)); p.anti_alias = true; p }
 
 // ------------------------------------------------------------------ text layout cache
-type Key = (String, String, bool, u32);
+type Key = (String, String, bool, u32, u8, i32, u32);
 fn layout_cache() -> &'static Mutex<HashMap<Key, Arc<text::Layout>>> { static C: OnceLock<Mutex<HashMap<Key, Arc<text::Layout>>>> = OnceLock::new(); C.get_or_init(|| Mutex::new(HashMap::new())) }
-pub fn text_layout(s: &str, font: &str, bold: bool, size: f32) -> Arc<text::Layout> {
-    let k = (s.to_string(), font.to_string(), bold, (size * 10.0) as u32);
+pub fn text_layout(s: &str, font: &str, bold: bool, size: f32) -> Arc<text::Layout> { text_layout_fx(s, font, bold, size, &TextFx::default()) }
+pub fn text_layout_fx(s: &str, font: &str, bold: bool, size: f32, fx: &TextFx) -> Arc<text::Layout> {
+    let k = (s.to_string(), font.to_string(), bold, (size * 10.0) as u32, fx.align, (fx.letter * 1000.0) as i32, (fx.line * 100.0) as u32);
     let mut c = layout_cache().lock().unwrap();
     if let Some(l) = c.get(&k) { return l.clone(); }
     if c.len() > 400 { c.clear(); }
-    let l = Arc::new(text::layout(s, font, bold, size));
+    let l = Arc::new(text::layout_fx(s, font, bold, size, fx.align, fx.letter, fx.line));
     c.insert(k, l.clone());
     l
 }
 /// Size of a text object (used for selection boxes)
 pub fn text_size(o: &Obj) -> Option<Vec2> {
     if let Kind::Text { text, style, .. } = &o.kind {
-        let l = text_layout(if text.is_empty() { " " } else { text }, &style.font, style.bold, style.size);
+        let l = text_layout_fx(if text.is_empty() { " " } else { text }, &style.font, style.bold, style.size, &style.fx);
         let (w, h, _, _) = text_box(l.width, l.height, style);
         Some(Vec2::new(w, h))
     } else { None }
@@ -57,8 +58,9 @@ pub fn text_box(tw: f32, th: f32, style: &TextStyle) -> (f32, f32, f32, f32) {
     match style.frame {
         None => { let p = if style.bg.is_some() { s * 0.3 } else { 0.0 }; (tw + p * 2.0, th + p * 2.0, p, p) }
         Some(ShapeKind::Ellipse) => { let (w, h) = (tw * 1.42 + s * 0.6, th * 1.42 + s * 0.5); (w, h, (w - tw) / 2.0, (h - th) / 2.0) }
-        Some(ShapeKind::Bubble) => { let p = s * 0.45; let (w, bh) = (tw + p * 2.0, th + p * 2.0); (w, bh / 0.75, p, p) }
-        Some(ShapeKind::RoundBubble) => { let (w, bh) = (tw * 1.42 + s * 0.6, th * 1.42 + s * 0.5); (w, bh / 0.8, (w - tw) / 2.0, (bh - th) / 2.0) }
+        // with the tail on top, the body and the text sit lower
+        Some(ShapeKind::Bubble) => { let p = s * 0.45; let (w, bh) = (tw + p * 2.0, th + p * 2.0); let h = bh / 0.75; (w, h, p, p + if style.fx.tail >= 2 { h - bh } else { 0.0 }) }
+        Some(ShapeKind::RoundBubble) => { let (w, bh) = (tw * 1.42 + s * 0.6, th * 1.42 + s * 0.5); let h = bh / 0.8; (w, h, (w - tw) / 2.0, (bh - th) / 2.0 + if style.fx.tail >= 2 { h - bh } else { 0.0 }) }
         Some(ShapeKind::Cloud) => { let (w, h) = (tw * 1.55 + s * 1.2, th * 1.9 + s * 1.2); (w, h, (w - tw) / 2.0, h * 0.55 - th / 2.0) }
         Some(ShapeKind::Hexagon) | Some(ShapeKind::Parallelogram) => { let p = s * 0.45; let w = tw + p * 2.0 + th * 0.9; (w, th + p * 2.0, (w - tw) / 2.0, p) }
         Some(_) => { let p = s * 0.45; (tw + p * 2.0, th + p * 2.0, p, p) }
@@ -459,7 +461,7 @@ pub fn draw_object(pm: &mut Pixmap, o: &Obj, doc_w: f32, doc_h: f32, spot_done: 
         }
         Kind::Text { pos, text, style } => {
             if text.is_empty() { return; }
-            let l = text_layout(text, &style.font, style.bold, style.size);
+            let l = text_layout_fx(text, &style.font, style.bold, style.size, &style.fx);
             let (bw, bh, ox, oy) = text_box(l.width, l.height, style);
             let left = if o.rtl_text() { pos.x - bw } else { pos.x };
             let boxr = Rect::from_min_size(pos2(left, pos.y), Vec2::new(bw, bh));
@@ -472,6 +474,11 @@ pub fn draw_object(pm: &mut Pixmap, o: &Obj, doc_w: f32, doc_h: f32, spot_done: 
                     let fw = style.frame_w.max(0.0);
                     let inner = boxr.shrink(fw / 2.0 + 0.5);
                     if let (Some(p), _) = shape_path(kind, inner, fw) {
+                        // the bubble's tail on another side: mirror the shape around its middle
+                        let tail = if matches!(kind, ShapeKind::Bubble | ShapeKind::RoundBubble) { style.fx.tail } else { 0 };
+                        let (sx, sy) = (if tail % 2 == 1 { -1.0 } else { 1.0 }, if tail >= 2 { -1.0 } else { 1.0 });
+                        let c = inner.center();
+                        let p = if tail == 0 { p } else { match p.transform(Transform::from_row(sx, 0.0, 0.0, sy, c.x * (1.0 - sx), c.y * (1.0 - sy))) { Some(q) => q, None => return } };
                         let stroke = Stroke { width: fw, line_join: LineJoin::Round, line_cap: LineCap::Round, ..Default::default() };
                         if o.shadow { pm.fill_path(&p, &paint(Rgba([0, 0, 0, 60]), 1.0), FillRule::Winding, Transform::from_translate(fw + 2.0, fw + 3.0), None); }
                         if kind == ShapeKind::Cloud {
@@ -495,7 +502,29 @@ pub fn draw_object(pm: &mut Pixmap, o: &Obj, doc_w: f32, doc_h: f32, spot_done: 
                 }
             }
             if let Some(path) = text::text_path(&l, left + ox, pos.y + oy) {
-                if o.shadow && style.bg.is_none() && style.frame.is_none() {
+                // glow or soft coloured shadow, drawn blurred on a small layer under the letters
+                let fx = style.fx;
+                if fx.effect > 0 {
+                    let rad = (style.size * fx.effect_size).max(1.0);
+                    let b = path.bounds();
+                    let pad = rad * 3.0 + 4.0;
+                    let (off_x, off_y) = if fx.effect == 2 { (style.size * 0.07 + 1.0, style.size * 0.09 + 1.0) } else { (0.0, 0.0) };
+                    let (lx, ly) = ((b.left() - pad + off_x).floor(), (b.top() - pad + off_y).floor());
+                    let (lw, lh) = ((b.width() + pad * 2.0).ceil() as u32, (b.height() + pad * 2.0).ceil() as u32);
+                    if lw < 6000 && lh < 6000 {
+                        if let Some(mut layer) = Pixmap::new(lw.max(1), lh.max(1)) {
+                            let t = Transform::from_translate(-lx + off_x, -ly + off_y);
+                            let c = paint(fx.effect_color, 1.0);
+                            layer.fill_path(&path, &c, FillRule::Winding, t, None);
+                            if fx.effect == 1 { layer.stroke_path(&path, &c, &Stroke { width: rad, line_join: LineJoin::Round, ..Default::default() }, t, None); }
+                            let blur = if fx.effect == 1 { rad * 0.6 } else { rad * 0.35 };
+                            box_blur(&mut layer, Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(lw as f32, lh as f32)), blur);
+                            // a glow is drawn twice so it stays bright near the letters
+                            for _ in 0..(if fx.effect == 1 { 2 } else { 1 }) { pm.draw_pixmap(lx as i32, ly as i32, layer.as_ref(), &PixmapPaint::default(), tf, None); }
+                        }
+                    }
+                }
+                if o.shadow && fx.effect == 0 && style.bg.is_none() && style.frame.is_none() {
                     pm.fill_path(&path, &paint(Rgba([0, 0, 0, 90]), 1.0), FillRule::Winding, Transform::from_translate(style.size * 0.04 + 1.0, style.size * 0.05 + 1.0), None);
                 }
                 if style.outline {
@@ -503,7 +532,15 @@ pub fn draw_object(pm: &mut Pixmap, o: &Obj, doc_w: f32, doc_h: f32, spot_done: 
                     let s = Stroke { width: (style.size * style.outline_w).max(1.5), line_join: LineJoin::Round, ..Default::default() };
                     pm.stroke_path(&path, &paint(oc, 1.0), &s, tf, None);
                 }
-                pm.fill_path(&path, &paint(o.color, 1.0), FillRule::Winding, tf, None);
+                match fx.gradient {
+                    Some(g2) => {
+                        let (y0, y1) = (pos.y + oy, pos.y + oy + l.height.max(1.0));
+                        let shader = tiny_skia::LinearGradient::new(tiny_skia::Point::from_xy(0.0, y0), tiny_skia::Point::from_xy(0.0, y1), vec![tiny_skia::GradientStop::new(0.0, color(o.color, 1.0)), tiny_skia::GradientStop::new(1.0, color(g2, 1.0))], tiny_skia::SpreadMode::Pad, Transform::identity());
+                        let mut gp = Paint::default(); gp.anti_alias = true;
+                        match shader { Some(sh) => { gp.shader = sh; pm.fill_path(&path, &gp, FillRule::Winding, tf, None); } None => { pm.fill_path(&path, &paint(o.color, 1.0), FillRule::Winding, tf, None); } }
+                    }
+                    None => pm.fill_path(&path, &paint(o.color, 1.0), FillRule::Winding, tf, None),
+                }
             }
         }
         Kind::Stamp { c, num, fmt, shape, style, size } => {
