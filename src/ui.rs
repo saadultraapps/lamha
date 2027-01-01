@@ -176,6 +176,8 @@ pub const ICONS: &[(&str, &str, &str)] = &[
     ("warn", "M12 3.5 L21.5 20 L2.5 20 Z M12 10 L12 14", "O 12 17 1"),
     ("keyboard", "R 2.5 6 19 12 2 M6.5 14.5 L17.5 14.5", "O 7 10 0.9 O 10.3 10 0.9 O 13.7 10 0.9 O 17 10 0.9"),
     ("language", "O 12 12 9 M3 12 L21 12 M12 3 Q16.5 7.5 16.5 12 Q16.5 16.5 12 21 Q7.5 16.5 7.5 12 Q7.5 7.5 12 3", ""),
+    ("help", "O 12 12 9 M9.3 9.3 Q9.3 6.6 12 6.6 Q14.7 6.6 14.7 9.1 Q14.7 10.9 12.9 11.8 Q12 12.3 12 13.6 L12 14.2", "O 12 17.4 1.1"),
+    ("print", "M7 8.5 L7 3.5 L17 3.5 L17 8.5 M7 17.5 L4.5 17.5 Q3.5 17.5 3.5 16.5 L3.5 9.5 Q3.5 8.5 4.5 8.5 L19.5 8.5 Q20.5 8.5 20.5 9.5 L20.5 16.5 Q20.5 17.5 19.5 17.5 L17 17.5 R 7 14 10 7 0.5", ""),
     ("folder", "M3 7 L3 18 Q3 19 4 19 L20 19 Q21 19 21 18 L21 9.5 Q21 8.5 20 8.5 L11.5 8.5 L9.5 5.5 L4 5.5 Q3 5.5 3 6.5 Z", ""),
 ];
 pub fn draw_icon(name: &str, col: [u8; 4]) -> Option<Pixmap> {
@@ -246,8 +248,9 @@ pub fn primary(ui: &mut Ui, text: &str, p: &Pal) -> Response {
 }
 pub fn button(ui: &mut Ui, text: &str) -> Response { ui.add(egui::Button::new(text).min_size(Vec2::new(80.0, 30.0))) }
 /// Paragraph that wraps correctly in Arabic (each line is shaped separately)
-pub fn para(ui: &mut Ui, key: &'static str, color: Color32) {
-    let text = crate::i18n::raw(key);
+pub fn para(ui: &mut Ui, key: &'static str, color: Color32) { para_text(ui, crate::i18n::raw(key), color) }
+/// Paragraph of any text that wraps correctly in Arabic
+pub fn para_text(ui: &mut Ui, text: &str, color: Color32) {
     if !rtl() { ui.label(egui::RichText::new(text).color(color)); return; }
     let width = ui.available_width().max(60.0);
     let font = TextStyle::Body.resolve(ui.style());

@@ -199,7 +199,10 @@ unsafe fn add_tray(h: HWND) {
     let mut nid = tray_data(h);
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    let mut icon = LoadIconW(hinst(), 1 as *const u16);
+    // the small picture made for the tray, not the big one shrunk
+    let sm = GetSystemMetrics(SM_CXSMICON);
+    let mut icon = LoadImageW(hinst(), 1 as *const u16, IMAGE_ICON, sm, sm, LR_DEFAULTCOLOR) as HICON;
+    if icon.is_null() { icon = LoadIconW(hinst(), 1 as *const u16); }
     if icon.is_null() { icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION); }
     nid.hIcon = icon;
     let tip: Vec<u16> = crate::i18n::raw("Lamha - screen capture").encode_utf16().collect();
@@ -1145,4 +1148,134 @@ unsafe fn paint(h: HWND, o: &mut Ov) {
     SelectObject(src, old_src); DeleteDC(src);
     SelectObject(mem, old_back); DeleteDC(mem);
     EndPaint(h, &ps);
+}
+
+// ------------------------------------------------------------------ printing
+/// The printers Windows knows, and the default one
+pub fn printers() -> (Vec<String>, Option<String>) {
+    use windows_sys::Win32::Graphics::Printing::*;
+    unsafe {
+        let flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+        let (mut need, mut count) = (0u32, 0u32);
+        EnumPrintersW(flags, std::ptr::null(), 4, std::ptr::null_mut(), 0, &mut need, &mut count);
+        let mut list = Vec::new();
+        if need > 0 {
+            let mut buf = vec![0u8; need as usize];
+            if EnumPrintersW(flags, std::ptr::null(), 4, buf.as_mut_ptr(), need, &mut need, &mut count) != 0 {
+                let items = std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_4W, count as usize);
+                for it in items { if !it.pPrinterName.is_null() { list.push(from_wide(it.pPrinterName)); } }
+            }
+        }
+        let mut n = 0u32;
+        GetDefaultPrinterW(std::ptr::null_mut(), &mut n);
+        let def = if n > 0 { let mut b = vec![0u16; n as usize]; if GetDefaultPrinterW(b.as_mut_ptr(), &mut n) != 0 { Some(String::from_utf16_lossy(&b[..(n as usize).saturating_sub(1)])) } else { None } } else { None };
+        (list, def)
+    }
+}
+unsafe fn from_wide(p: *const u16) -> String { let mut n = 0; while *p.add(n) != 0 { n += 1; } String::from_utf16_lossy(std::slice::from_raw_parts(p, n)) }
+
+/// The printer's own settings (DEVMODE), changed to our paper, direction, copies and colour.
+/// `prompt` opens the printer's own settings window first.
+unsafe fn printer_devmode(name: &str, s: &crate::print::PrintSettings, prompt: Option<HWND>, start: Option<&[u8]>) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Graphics::Printing::*;
+    let wn = wz(name);
+    let mut hp: HANDLE = std::ptr::null_mut();
+    if OpenPrinterW(wn.as_ptr(), &mut hp, std::ptr::null()) == 0 { return None; }
+    let size = DocumentPropertiesW(std::ptr::null_mut(), hp, wn.as_ptr(), std::ptr::null_mut(), std::ptr::null(), 0);
+    if size <= 0 { ClosePrinter(hp); return None; }
+    let mut buf = vec![0u8; size as usize];
+    let dm = buf.as_mut_ptr() as *mut DEVMODEW;
+    DocumentPropertiesW(std::ptr::null_mut(), hp, wn.as_ptr(), dm, std::ptr::null(), DM_OUT_BUFFER);
+    if let Some(prev) = start { if prev.len() == buf.len() { buf.copy_from_slice(prev); } }
+    let d = &mut *dm;
+    d.Anonymous1.Anonymous1.dmPaperSize = crate::print::PAPERS[s.paper.min(crate::print::PAPERS.len() - 1)].3;
+    d.Anonymous1.Anonymous1.dmOrientation = if s.landscape { DMORIENT_LANDSCAPE as i16 } else { DMORIENT_PORTRAIT as i16 };
+    d.Anonymous1.Anonymous1.dmCopies = s.copies.clamp(1, 999) as i16;
+    d.dmFields |= DM_PAPERSIZE | DM_ORIENTATION | DM_COPIES;
+    if s.gray { d.dmColor = DMCOLOR_MONOCHROME; d.dmFields |= DM_COLOR; }
+    let mut out = buf.clone();
+    let mode = DM_IN_BUFFER | DM_OUT_BUFFER | if prompt.is_some() { DM_IN_PROMPT } else { 0 };
+    let r = DocumentPropertiesW(prompt.unwrap_or(std::ptr::null_mut()), hp, wn.as_ptr(), out.as_mut_ptr() as *mut DEVMODEW, buf.as_ptr() as *const DEVMODEW, mode);
+    ClosePrinter(hp);
+    // 1 is OK; with the window, 2 is Cancel
+    if r == 1 { Some(out) } else if prompt.is_some() { None } else { Some(buf) }
+}
+
+/// Open the printer's own settings window (quality, paper tray and so on); returns its settings to print with
+pub fn printer_settings_window(sh: &Shared, name: &str, s: &crate::print::PrintSettings, prev: Option<&[u8]>) -> Option<(Vec<u8>, bool, i16, u32)> {
+    unsafe {
+        let dm = printer_devmode(name, s, Some(editor(sh)), prev)?;
+        let d = &*(dm.as_ptr() as *const DEVMODEW);
+        let a = d.Anonymous1.Anonymous1;
+        Some((dm.clone(), a.dmOrientation == DMORIENT_LANDSCAPE as i16, a.dmPaperSize, a.dmCopies.max(1) as u32))
+    }
+}
+
+/// Print the pages: each image is (RGBA pixels, width, height, caption)
+pub fn print_pages(name: &str, s: &crate::print::PrintSettings, devmode: Option<&[u8]>, pages: &[Vec<crate::print::Placed>], images: &[(Vec<u8>, u32, u32, String)], title: &str) -> Result<(), String> {
+    use windows_sys::Win32::Storage::Xps::*;
+    unsafe {
+        let dm = printer_devmode(name, s, None, devmode).ok_or_else(|| crate::i18n::raw("This printer could not be opened").to_string())?;
+        let wn = wz(name);
+        let dc = CreateDCW(std::ptr::null(), wn.as_ptr(), std::ptr::null(), dm.as_ptr() as *const DEVMODEW);
+        if dc.is_null() { return Err(crate::i18n::raw("This printer could not be opened").into()); }
+        let dpi_x = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32; let dpi_y = GetDeviceCaps(dc, LOGPIXELSY as i32) as f32;
+        let off_x = GetDeviceCaps(dc, PHYSICALOFFSETX as i32) as f32; let off_y = GetDeviceCaps(dc, PHYSICALOFFSETY as i32) as f32;
+        let to_px = |x_mm: f32, y_mm: f32| ((x_mm / 25.4 * dpi_x - off_x).round() as i32, (y_mm / 25.4 * dpi_y - off_y).round() as i32);
+        let wt = wz(title);
+        let doc = DOCINFOW { cbSize: std::mem::size_of::<DOCINFOW>() as i32, lpszDocName: wt.as_ptr(), lpszOutput: std::ptr::null(), lpszDatatype: std::ptr::null(), fwType: 0 };
+        if StartDocW(dc, &doc) <= 0 { DeleteDC(dc); return Err(crate::i18n::raw("The printer did not accept the job").into()); }
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+        let font_h = (3.2 / 25.4 * dpi_y) as i32;
+        let face = wz("Segoe UI");
+        let font = CreateFontW(-font_h, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
+        let mut ok = true;
+        for page in pages {
+            if StartPage(dc) <= 0 { ok = false; break; }
+            for pl in page {
+                let Some((px, iw, ih, cap)) = images.get(pl.image) else { continue };
+                // the source part, in pixels
+                let sx = (pl.src.min.x * *iw as f32).round() as i32; let sy = (pl.src.min.y * *ih as f32).round() as i32;
+                let sw = ((pl.src.width() * *iw as f32).round() as i32).max(1); let sh = ((pl.src.height() * *ih as f32).round() as i32).max(1);
+                let (x0, y0) = to_px(pl.dest.min.x, pl.dest.min.y); let (x1, y1) = to_px(pl.dest.max.x, pl.dest.max.y);
+                // Windows wants bottom-up rows of blue, green, red on white
+                let mut bgr = vec![0u8; (*iw * *ih * 4) as usize];
+                for (i, c) in px.chunks_exact(4).enumerate() {
+                    let a = c[3] as u32;
+                    let mix = |v: u8| ((v as u32 * a + 255 * (255 - a)) / 255) as u8;
+                    let (r, g, b) = (mix(c[0]), mix(c[1]), mix(c[2]));
+                    let (r, g, b) = if s.gray { let y = ((r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000) as u8; (y, y, y) } else { (r, g, b) };
+                    bgr[i * 4] = b; bgr[i * 4 + 1] = g; bgr[i * 4 + 2] = r;
+                }
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi.bmiHeader.biWidth = *iw as i32; bi.bmiHeader.biHeight = -(*ih as i32);
+                bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+                // with a top-down picture, the source y counts from the top
+                StretchDIBits(dc, x0, y0, (x1 - x0).max(1), (y1 - y0).max(1), sx, *ih as i32 - sy - sh, sw, sh, bgr.as_ptr() as *const c_void, &bi, DIB_RGB_COLORS, SRCCOPY);
+                if s.captions && !cap.is_empty() {
+                    let old = SelectObject(dc, font);
+                    SetBkMode(dc, TRANSPARENT as i32);
+                    let (cx0, _) = to_px(pl.cell.min.x, 0.0); let (cx1, cy1) = to_px(pl.cell.max.x, pl.cell.max.y);
+                    let mut r = RECT { left: cx0, top: cy1 - (5.5 / 25.4 * dpi_y) as i32, right: cx1, bottom: cy1 };
+                    let mut t: Vec<u16> = cap.encode_utf16().collect();
+                    DrawTextW(dc, t.as_mut_ptr(), t.len() as i32, &mut r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    SelectObject(dc, old);
+                }
+                if s.cut_lines {
+                    let pen = CreatePen(PS_DOT, 0, 0x00999999);
+                    let old = SelectObject(dc, pen);
+                    let (a0, b0) = to_px(pl.cell.min.x, pl.cell.min.y); let (a1, b1) = to_px(pl.cell.max.x, pl.cell.max.y);
+                    MoveToEx(dc, a0, b0, std::ptr::null_mut()); LineTo(dc, a1, b0); LineTo(dc, a1, b1); LineTo(dc, a0, b1); LineTo(dc, a0, b0);
+                    SelectObject(dc, old); DeleteObject(pen);
+                }
+            }
+            if EndPage(dc) <= 0 { ok = false; break; }
+        }
+        DeleteObject(font);
+        if ok { EndDoc(dc); } else { AbortDoc(dc); }
+        DeleteDC(dc);
+        if ok { Ok(()) } else { Err(crate::i18n::raw("Printing stopped").into()) }
+    }
 }

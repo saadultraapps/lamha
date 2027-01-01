@@ -91,7 +91,7 @@ fn civil(t: i64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 #[cfg(windows)]
-pub use crate::win::{error_box, os_version, open_url, http_get, swap_and_restart, update_balloon, hide_editor, local_offset_secs, open_file, request_capture, reveal_file, set_autostart, start, suspend_hotkeys, update_hotkeys};
+pub use crate::win::{printers, print_pages, printer_settings_window, error_box, os_version, open_url, http_get, swap_and_restart, update_balloon, hide_editor, local_offset_secs, open_file, request_capture, reveal_file, set_autostart, start, suspend_hotkeys, update_hotkeys};
 
 #[cfg(not(windows))]
 mod other {
@@ -122,6 +122,9 @@ mod other {
     }
     pub fn swap_and_restart(_exe: &std::path::Path, _new: &std::path::Path, _v: &str) -> Result<(), String> { Err("Updating works on Windows only".into()) }
     pub fn update_balloon(_v: &str) {}
+    pub fn printers() -> (Vec<String>, Option<String>) { (vec!["Test printer".into()], None) }
+    pub fn print_pages(_n: &str, _s: &crate::print::PrintSettings, _d: Option<&[u8]>, _p: &[Vec<crate::print::Placed>], _i: &[(Vec<u8>, u32, u32, String)], _t: &str) -> Result<(), String> { Err("Printing works on Windows only".into()) }
+    pub fn printer_settings_window(_sh: &Shared, _n: &str, _s: &crate::print::PrintSettings, _p: Option<&[u8]>) -> Option<(Vec<u8>, bool, i16, u32)> { None }
     pub fn error_box(t: &str) { eprintln!("{}", t); }
     pub fn os_version() -> String { std::env::consts::OS.into() }
     pub fn open_url(u: &str) { let _ = std::process::Command::new("xdg-open").arg(u).spawn(); }

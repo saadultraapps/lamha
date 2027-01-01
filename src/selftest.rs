@@ -34,7 +34,7 @@ pub fn run(dir: &Path, input: Option<&Path>) -> Result<(), String> {
         d.objs.push(mk(Kind::Stamp { c: pos2(1110.0 + (i % 4) as f32 * 120.0, 60.0 + (i / 4) as f32 * 110.0), num: i as u32 + 1, fmt, shape: *ss, style, size: 64.0 }, colors[i % 5], 4.0));
     }
     // text: Arabic, English, mixed
-    let ts = |size: f32, bg: Option<Rgba>, outline: bool| TextStyle { size, font: font.clone(), bold: true, bg, outline };
+    let ts = |size: f32, bg: Option<Rgba>, outline: bool| TextStyle::plain(size, font.clone(), true, bg, outline);
     d.objs.push(mk(Kind::Text { pos: pos2(1560.0, 420.0), text: "مرحبا بك في لمحة".into(), style: ts(48.0, None, false) }, Rgba([20, 20, 20, 255]), 1.0));
     d.objs.push(mk(Kind::Text { pos: pos2(1560.0, 490.0), text: "السعر 250 ريال - عرض 2026".into(), style: ts(36.0, Some(Rgba([255, 204, 0, 255])), false) }, Rgba([20, 20, 20, 255]), 1.0));
     d.objs.push(mk(Kind::Text { pos: pos2(1560.0, 560.0), text: "سطر أول\nوالسطر الثاني أطول قليلاً".into(), style: ts(34.0, None, true) }, Rgba([255, 59, 48, 255]), 1.0));
@@ -48,6 +48,20 @@ pub fn run(dir: &Path, input: Option<&Path>) -> Result<(), String> {
     // blur / pixelate over the arabic text
     d.objs.push(mk(Kind::Blur { rect: Rect::from_min_max(pos2(1150.0, 480.0), pos2(1360.0, 540.0)), strength: 8.0, pixelate: false }, Rgba::BLACK, 1.0));
     d.objs.push(mk(Kind::Blur { rect: Rect::from_min_max(pos2(1150.0, 680.0), pos2(1300.0, 740.0)), strength: 10.0, pixelate: true }, Rgba::BLACK, 1.0));
+    // text frames, outline colours and see-through fills
+    {
+        let mut tb = Document::new(image::RgbaImage::from_pixel(1400, 520, image::Rgba([90, 140, 190, 255])), "text");
+        let mut n = 100u64;
+        for (i, fr) in TEXT_FRAMES.iter().enumerate() {
+            n += 1;
+            let mut st = TextStyle::plain(34.0, font.clone(), true, Some(Rgba([255, 255, 255, if i % 2 == 0 { 255 } else { 140 }])), i % 3 == 0);
+            st.frame = Some(*fr); st.frame_color = colors[i % 5]; st.frame_w = 4.0;
+            if i % 3 == 0 { st.outline_color = Some(Rgba([255, 204, 0, 255])); st.outline_w = 0.14; }
+            let x = if i % 2 == 0 { 320.0 } else { 20.0 } + (i % 4) as f32 * 340.0; let y = 60.0 + (i / 4) as f32 * 230.0;
+            tb.objs.push(Obj { id: n, kind: Kind::Text { pos: pos2(x, y), text: if i % 2 == 0 { "مرحبا لمحة".into() } else { "Hello Lamha".into() }, style: st }, color: Rgba([20, 20, 20, 255]), width: 1.0, dashed: false, shadow: false, opacity: 1.0, rot: 0.0 });
+        }
+        tb.flatten().save(dir.join("text_frames.png")).map_err(|e| e.to_string())?;
+    }
     let flat = d.flatten();
     flat.save(dir.join("all_tools.png")).map_err(|e| e.to_string())?;
     // spotlight

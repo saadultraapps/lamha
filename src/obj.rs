@@ -100,7 +100,23 @@ pub fn format_number(n: u32, f: NumFmt) -> String {
 }
 
 #[derive(Clone)]
-pub struct TextStyle { pub size: f32, pub font: String, pub bold: bool, pub bg: Option<Rgba>, pub outline: bool }
+pub struct TextStyle {
+    pub size: f32, pub font: String, pub bold: bool,
+    /// fill behind the text, its alpha is the fill's see-through level
+    pub bg: Option<Rgba>,
+    pub outline: bool,
+    /// outline colour (None: black or white, whichever stands out) and thickness as a share of the size
+    pub outline_color: Option<Rgba>, pub outline_w: f32,
+    /// a frame around the text: a shape or a speech bubble
+    pub frame: Option<ShapeKind>, pub frame_color: Rgba, pub frame_w: f32,
+}
+impl TextStyle {
+    pub fn plain(size: f32, font: String, bold: bool, bg: Option<Rgba>, outline: bool) -> TextStyle {
+        TextStyle { size, font, bold, bg, outline, outline_color: None, outline_w: 0.12, frame: None, frame_color: Rgba::BLACK, frame_w: 3.0 }
+    }
+}
+/// Frames offered around a text
+pub const TEXT_FRAMES: &[ShapeKind] = &[ShapeKind::Rect, ShapeKind::RoundRect, ShapeKind::Ellipse, ShapeKind::Bubble, ShapeKind::RoundBubble, ShapeKind::Cloud, ShapeKind::Hexagon, ShapeKind::Parallelogram];
 
 #[derive(Clone)]
 pub enum Kind {

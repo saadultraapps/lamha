@@ -28,6 +28,7 @@ pub struct Style {
     pub color: Rgba, pub width: f32, pub dashed: bool, pub shadow: bool, pub opacity: f32,
     pub arrow: usize, pub shape: ShapeKind, pub fill: Option<Rgba>,
     pub text_size: f32, pub font: String, pub bold: bool, pub text_bg: Option<Rgba>, pub outline: bool,
+    pub outline_color: Option<Rgba>, pub outline_w: f32, pub text_frame: Option<ShapeKind>, pub frame_color: Rgba, pub frame_w: f32,
     pub stamp_shape: StampShape, pub stamp_style: StampStyle, pub fmt: NumFmt, pub stamp_size: f32,
     pub blur: f32, pub pixel: f32, pub spot_dim: f32, pub spot_ellipse: bool, pub hl_color: Rgba, pub hl_width: f32, pub pen_width: f32,
 }
@@ -66,7 +67,7 @@ enum Drag {
 struct ColorRm { region: Option<Rect>, colors: Vec<Rgba>, tol: f32, soft: f32, key: u64, preview: Option<Pixmap>, active: bool }
 
 #[derive(PartialEq)]
-enum Dialog { None, Update, Resize, Canvas, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
+enum Dialog { None, Update, Print, Help, Resize, Canvas, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
 
 pub struct LamhaApp {
     shared: Arc<Shared>,
@@ -81,6 +82,15 @@ pub struct LamhaApp {
     tiles: Vec<(TextureHandle, Rect)>,
     tex_key: (usize, u64, u64),
     composed: Option<Pixmap>,
+    /// while one object is dragged: (object, document change when the drag began) and its own small texture
+    live: Option<(u64, u64)>,
+    live_tex: Option<(TextureHandle, Rect)>,
+    print: Option<PrintUi>,
+    help_topic: usize,
+    /// the Esc that opened a dialog must not also close it in the same frame
+    esc_pass: u64,
+    help_find: String,
+    print_last: crate::print::PrintSettings,
     crop: Option<Rect>,
     /// cropping a picture placed on top instead of the whole image
     crop_obj: Option<u64>,
@@ -143,11 +153,11 @@ impl LamhaApp {
             shared, docs: Vec::new(), active: 0, tool: Tool::Select,
             st: Style {
                 color: Rgba::RED, width: 5.0, dashed: false, shadow: true, opacity: 1.0, arrow: 0, shape: ShapeKind::Rect, fill: None,
-                text_size: 32.0, font: text::default_font(), bold: true, text_bg: None, outline: false,
+                text_size: 32.0, font: text::default_font(), bold: true, text_bg: None, outline: false, outline_color: None, outline_w: 0.12, text_frame: None, frame_color: Rgba::BLACK, frame_w: 3.0,
                 stamp_shape: StampShape::Circle, stamp_style: StampStyle::Solid, fmt: NumFmt::Digits, stamp_size: 44.0,
                 blur: 10.0, pixel: 12.0, spot_dim: 0.6, spot_ellipse: false, hl_color: Rgba([255, 235, 59, 255]), hl_width: 22.0, pen_width: 5.0,
             },
-            sel: None, drag: None, editing: None, next_id: 1, tiles: Vec::new(), tex_key: (usize::MAX, 0, 0), composed: None,
+            sel: None, drag: None, editing: None, next_id: 1, tiles: Vec::new(), tex_key: (usize::MAX, 0, 0), composed: None, live: None, live_tex: None, print: None, print_last: Default::default(), help_topic: 0, help_find: String::new(), esc_pass: u64::MAX,
             crop: None, crop_obj: None, area: None, area_clear: false, rot_deg: 0.0, rot_crop: false, canv: None, ctrl_down: false, quad: None, crm: ColorRm { tol: 12.0, soft: 8.0, ..Default::default() }, dialog: Dialog::None, toast: None,
             icons: HashMap::new(), clipboard: arboard::Clipboard::new().ok(), last_style_ckpt: None, space_pan: false, hover_doc: None, dark: false,
             d_w: 0, d_h: 0, d_keep: true, d_pct: 100.0, d_pad: [40; 4], d_pad_each: false, d_pad_color: Some(Rgba::WHITE), cv_mode: 0, cv_w: 0, cv_h: 0, cv_anchor: 4,
@@ -199,7 +209,7 @@ impl LamhaApp {
                     Tool::Shape => { draw(pm, ob(Kind::Shape { rect: Rect::from_min_max(pos2(8.0, 8.0), pos2(40.0, 40.0)), shape: ShapeKind::Rect, fill: None }, w, 4.0)); draw(pm, ob(Kind::Shape { rect: Rect::from_min_max(pos2(26.0, 26.0), pos2(57.0, 57.0)), shape: ShapeKind::Ellipse, fill: None }, w, 4.0)); }
                     Tool::Pen => draw(pm, ob(Kind::Pen { pts: (0..20).map(|i| pos2(10.0 + i as f32 * 2.3, 40.0 + (i as f32 * 0.6).sin() * 12.0)).collect(), highlighter: false }, w, 4.0)),
                     Tool::Highlighter => { draw(pm, ob(Kind::Pen { pts: vec![pos2(10.0, 36.0), pos2(54.0, 36.0)], highlighter: true }, Rgba([255, 214, 0, 255]), 18.0)); draw(pm, ob(Kind::Shape { rect: Rect::from_min_max(pos2(12.0, 30.0), pos2(52.0, 31.0)), shape: ShapeKind::Rect, fill: Some(w) }, w, 2.0)); }
-                    Tool::Text => draw(pm, ob(Kind::Text { pos: pos2(18.0, 6.0), text: "T".into(), style: TextStyle { size: 44.0, font: text::default_font(), bold: true, bg: None, outline: false } }, w, 1.0)),
+                    Tool::Text => draw(pm, ob(Kind::Text { pos: pos2(18.0, 6.0), text: "T".into(), style: TextStyle::plain(44.0, text::default_font(), true, None, false) }, w, 1.0)),
                     Tool::Stamp => draw(pm, ob(Kind::Stamp { c: pos2(32.0, 32.0), num: 1, fmt: NumFmt::Digits, shape: StampShape::Circle, style: StampStyle::Solid, size: 42.0 }, blue, 3.0)),
                     Tool::Blur => { for i in 0..4 { draw(pm, ob(Kind::Shape { rect: Rect::from_center_size(pos2(32.0, 32.0), Vec2::splat(46.0 - i as f32 * 11.0)), shape: ShapeKind::Ellipse, fill: Some(w.with_alpha(0.25)) }, w, 0.0)); } }
                     Tool::Pixelate => { for y in 0..4 { for x in 0..4 { let a = if (x + y) % 2 == 0 { 0.9 } else { 0.35 }; draw(pm, ob(Kind::Shape { rect: Rect::from_min_size(pos2(12.0 + x as f32 * 10.0, 12.0 + y as f32 * 10.0), Vec2::splat(10.0)), shape: ShapeKind::Rect, fill: Some(w.with_alpha(a)) }, w, 0.0)); } } }
@@ -392,7 +402,7 @@ impl LamhaApp {
     fn st_clone(&self) -> Style {
         let s = &self.st;
         Style { color: s.color, width: s.width, dashed: s.dashed, shadow: s.shadow, opacity: s.opacity, arrow: s.arrow, shape: s.shape, fill: s.fill,
-            text_size: s.text_size, font: s.font.clone(), bold: s.bold, text_bg: s.text_bg, outline: s.outline, stamp_shape: s.stamp_shape, stamp_style: s.stamp_style,
+            text_size: s.text_size, font: s.font.clone(), bold: s.bold, text_bg: s.text_bg, outline: s.outline, outline_color: s.outline_color, outline_w: s.outline_w, text_frame: s.text_frame, frame_color: s.frame_color, frame_w: s.frame_w, stamp_shape: s.stamp_shape, stamp_style: s.stamp_style,
             fmt: s.fmt, stamp_size: s.stamp_size, blur: s.blur, pixel: s.pixel, spot_dim: s.spot_dim, spot_ellipse: s.spot_ellipse, hl_color: s.hl_color, hl_width: s.hl_width, pen_width: s.pen_width }
     }
     /// Load the selected object's look into the panel
@@ -403,7 +413,7 @@ impl LamhaApp {
             Kind::Pen { .. } => { self.st.color = o.color; self.st.pen_width = o.width; }
             Kind::Arrow { style, .. } => { self.st.color = o.color; self.st.width = o.width; if let Some(i) = ARROW_PRESETS.iter().position(|(_, s)| s == style) { self.st.arrow = i; } }
             Kind::Shape { shape, fill, .. } => { self.st.color = o.color; self.st.width = o.width; self.st.shape = *shape; self.st.fill = *fill; }
-            Kind::Text { style, .. } => { self.st.color = o.color; self.st.text_size = style.size; self.st.font = style.font.clone(); self.st.bold = style.bold; self.st.text_bg = style.bg; self.st.outline = style.outline; }
+            Kind::Text { style, .. } => { self.st.color = o.color; self.st.text_size = style.size; self.st.font = style.font.clone(); self.st.bold = style.bold; self.st.text_bg = style.bg; self.st.outline = style.outline; self.st.outline_color = style.outline_color; self.st.outline_w = style.outline_w; self.st.text_frame = style.frame; self.st.frame_color = style.frame_color; self.st.frame_w = style.frame_w; }
             Kind::Stamp { shape, style, fmt, size, .. } => { self.st.color = o.color; self.st.stamp_shape = *shape; self.st.stamp_style = *style; self.st.fmt = *fmt; self.st.stamp_size = *size; }
             Kind::Blur { strength, pixelate, .. } => { if *pixelate { self.st.pixel = *strength } else { self.st.blur = *strength } }
             Kind::Spotlight { dim, ellipse, .. } => { self.st.spot_dim = *dim; self.st.spot_ellipse = *ellipse; }
@@ -692,14 +702,36 @@ impl LamhaApp {
                             Key::Num1 => { if let Some(d) = self.cur() { d.zoom = 1.0; d.pan = Vec2::ZERO; } }
                             Key::Plus | Key::Equals => self.zoom_by(1.25),
                             Key::Minus => self.zoom_by(0.8),
-                            Key::Tab => { if !self.docs.is_empty() { self.active = (self.active + 1) % self.docs.len(); self.sel = None; } }
+                            Key::Tab if modifiers.shift => self.next_image(-1),
+                            Key::Tab => self.next_image(1),
+                            Key::PageDown => self.next_image(1),
+                            Key::PageUp => self.next_image(-1),
+                            Key::N => self.capture(CaptureKind::Region, 0),
+                            Key::P => self.open_print(),
+                            Key::R if modifiers.shift => self.rotate90(false),
+                            Key::R => self.rotate90(true),
                             _ => {}
                         }
                         continue;
                     }
                     match k {
                         Key::Delete | Key::Backspace => { if self.tool == Tool::Area && self.area.is_some() { self.clear_area(); } else { self.delete_sel() } }
-                        Key::Escape => { if self.tool == Tool::Area && self.area.is_some() { self.area = None } else if matches!(self.tool, Tool::Crop | Tool::Perspective | Tool::RemoveColors | Tool::Rotate | Tool::Canvas) { self.set_tool(Tool::Select) } else if self.sel.is_some() { self.sel = None } else { self.set_tool(Tool::Select) } }
+                        // Esc, one step at a time: leave the selection or the tool, then close this image
+                        // (the next one shows), and with no image left go back next to the clock
+                        Key::Escape => {
+                            self.esc_pass = ctx.cumulative_pass_nr();
+                            if self.drag.is_some() { self.drag = None; }
+                            else if self.tool == Tool::Area && self.area.is_some() { self.area = None }
+                            else if self.sel.is_some() { self.sel = None }
+                            else if self.tool != Tool::Select { self.set_tool(Tool::Select) }
+                            else if !self.docs.is_empty() { self.request_close_tab(self.active) }
+                            else { platform::hide_editor(&self.shared) }
+                        }
+                        Key::PageDown if modifiers.ctrl => self.next_image(1),
+                        Key::PageUp if modifiers.ctrl => self.next_image(-1),
+                        Key::F2 => self.open_resize(),
+                        Key::F1 => { self.dialog = Dialog::Help; }
+                        Key::Home => { if let Some(d) = self.cur() { d.fit_pending = true } }
                         Key::Enter => match self.tool { Tool::Area => self.crop_area(), Tool::Rotate => self.apply_rotate(), Tool::Canvas => self.apply_canvas(), Tool::Crop => self.apply_crop(), Tool::Perspective => self.apply_perspective(), Tool::RemoveColors => self.apply_color_removal(), _ => {} },
                         Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => {
                             let s = if mods.shift { 10.0 } else { 1.0 };
@@ -716,6 +748,15 @@ impl LamhaApp {
                 _ => {}
             }
         }
+    }
+    fn rotate90(&mut self, right: bool) { if self.docs.is_empty() { return; } if right { self.flat_op(|i| image::imageops::rotate90(i)); } else { self.flat_op(|i| image::imageops::rotate270(i)); } }
+    /// Show the next (or previous) open image
+    fn next_image(&mut self, step: i32) {
+        let n = self.docs.len() as i32;
+        if n == 0 { return; }
+        self.finish_text();
+        self.active = ((self.active as i32 + step).rem_euclid(n)) as usize;
+        self.sel = None;
     }
     fn undo(&mut self) { self.finish_text(); if let Some(d) = self.cur() { d.doc.undo(); } self.sel = None; }
     fn redo(&mut self) { self.finish_text(); if let Some(d) = self.cur() { d.doc.redo(); } self.sel = None; }
@@ -755,6 +796,7 @@ impl LamhaApp {
         if item(self, ui, "save", tr("Save"), "Ctrl+S", has).clicked() { ui.close(); self.save(false); }
         if item(self, ui, "saveas", tr("Save as"), "Ctrl+Shift+S", has).clicked() { ui.close(); self.save(true); }
         if item(self, ui, "saveall", tr("Save all"), "Ctrl+Alt+S", has).clicked() { ui.close(); self.open_save_all(); }
+        if item(self, ui, "print", tr("Print"), "Ctrl+P", has).clicked() { ui.close(); self.open_print(); }
         ui.separator();
         ui.label(egui::RichText::new(tr("Recent files")).font(ui::bold(13.0)).color(p.text2));
         let list = crate::config::recent_list();
@@ -791,8 +833,8 @@ impl LamhaApp {
             if item(self, ui, "caption", tr("Caption")).clicked() { self.dialog = Dialog::Caption; ui.close(); }
             ui.separator();
             if item(self, ui, "rotate", tr("Rotate by any angle")).clicked() { self.set_tool(Tool::Rotate); ui.close(); }
-            if item(self, ui, "rotate", tr("Rotate left")).clicked() { self.flat_op(|i| image::imageops::rotate270(i)); ui.close(); }
-            if item(self, ui, "rotate", tr("Rotate right")).clicked() { self.flat_op(|i| image::imageops::rotate90(i)); ui.close(); }
+            if item(self, ui, "rotate", tr("Rotate left  (Ctrl+Shift+R)")).clicked() { self.flat_op(|i| image::imageops::rotate270(i)); ui.close(); }
+            if item(self, ui, "rotate", tr("Rotate right  (Ctrl+R)")).clicked() { self.flat_op(|i| image::imageops::rotate90(i)); ui.close(); }
             if item(self, ui, "merge", tr("Flip horizontal")).clicked() { self.flat_op(|i| image::imageops::flip_horizontal(i)); ui.close(); }
             if item(self, ui, "merge", tr("Flip vertical")).clicked() { self.flat_op(|i| image::imageops::flip_vertical(i)); ui.close(); }
             ui.separator();
@@ -896,6 +938,7 @@ impl LamhaApp {
                 let far = if i18n::rtl() { egui::Layout::left_to_right(egui::Align::Center) } else { egui::Layout::right_to_left(egui::Align::Center) };
                 ui.with_layout(far, |ui| {
                     if self.tbc(ui, "settings", tr("Settings"), "", true, compact).clicked() { self.open_settings(); }
+                    if self.tb_icon(ui, "help", true).on_hover_text(format!("{}  F1", tr("How to use Lamha"))).clicked() { self.dialog = Dialog::Help; }
                     let theme_icon = if self.dark { "sun" } else { "moon" };
                     if self.tb_icon(ui, theme_icon, true).on_hover_text(tr("Switch light or dark")).clicked() {
                         let t = if self.dark { "light" } else { "dark" };
@@ -1242,21 +1285,63 @@ impl LamhaApp {
             let mut font = self.st.font.clone();
             egui::ComboBox::from_id_salt("font").selected_text(font.clone()).width(220.0).show_ui(ui, |ui| { for f in &fonts { ui.selectable_value(&mut font, f.clone(), f); } });
             let mut size = self.st.text_size; let mut bold = self.st.bold; let mut outline = self.st.outline;
+            let mut oc = self.st.outline_color; let mut ow = self.st.outline_w;
             let c1 = ui::slider(ui, tr("Size"), &mut size, 8.0..=200.0);
             let c2 = ui::check(ui, &mut bold, tr("Bold"));
-            let c3 = ui::check(ui, &mut outline, tr("Outline"));
-            ui::section(ui, tr("Background box"), &p);
+            // outline around the letters, in its own colour
+            ui::section(ui, tr("Outline"), &p);
+            let c3 = ui::check(ui, &mut outline, tr("Outline around the letters"));
+            let mut c4 = false;
+            if outline {
+                ui::row(ui, |ui| {
+                    if ui.add(egui::Button::new(tr("Auto")).selected(oc.is_none())).on_hover_text(tr("Black or white, whichever stands out")).clicked() { oc = None; c4 = true; }
+                    let mut c = rgba_c32(oc.unwrap_or(self.st.color.contrast()));
+                    if ui.color_edit_button_srgba(&mut c).changed() { oc = Some(c32_rgba(c)); c4 = true; }
+                });
+                let mut pct = ow * 100.0;
+                if ui::slider(ui, tr("Outline thickness"), &mut pct, 4.0..=40.0) { ow = pct / 100.0; c4 = true; }
+            }
+            // fill behind the text, see-through if wanted
+            ui::section(ui, tr("Fill"), &p);
             let mut bg = self.st.text_bg;
             ui::row(ui, |ui| {
                 if ui.add(egui::Button::new(tr("None")).selected(bg.is_none())).clicked() { bg = None; }
-                if ui.add(egui::Button::new(tr("White")).selected(bg == Some(Rgba::WHITE))).clicked() { bg = Some(Rgba::WHITE); }
-                if ui.add(egui::Button::new(tr("Yellow")).selected(bg == Some(Rgba([255, 204, 0, 255])))).clicked() { bg = Some(Rgba([255, 204, 0, 255])); }
-                let mut c = rgba_c32(bg.unwrap_or(Rgba::BLACK));
-                if ui.color_edit_button_srgba(&mut c).changed() { bg = Some(c32_rgba(c)); }
+                if ui.add(egui::Button::new(tr("White")).selected(bg.map(|b| [b.0[0], b.0[1], b.0[2]]) == Some([255, 255, 255]))).clicked() { bg = Some(Rgba([255, 255, 255, bg.map(|b| b.0[3]).unwrap_or(255)])); }
+                if ui.add(egui::Button::new(tr("Yellow")).selected(bg.map(|b| [b.0[0], b.0[1], b.0[2]]) == Some([255, 204, 0]))).clicked() { bg = Some(Rgba([255, 204, 0, bg.map(|b| b.0[3]).unwrap_or(255)])); }
+                if ui.add(egui::Button::new(tr("Black")).selected(bg.map(|b| [b.0[0], b.0[1], b.0[2]]) == Some([0, 0, 0]))).clicked() { bg = Some(Rgba([0, 0, 0, bg.map(|b| b.0[3]).unwrap_or(160)])); }
+                let mut c = rgba_c32(bg.map(|b| Rgba([b.0[0], b.0[1], b.0[2], 255])).unwrap_or(Rgba::BLACK));
+                if ui.color_edit_button_srgba(&mut c).changed() { let a = bg.map(|b| b.0[3]).unwrap_or(255); let n = c32_rgba(c); bg = Some(Rgba([n.0[0], n.0[1], n.0[2], a])); }
             });
-            if font != self.st.font || c1 || c2 || c3 || bg != self.st.text_bg {
+            if let Some(b) = bg {
+                let mut pct = b.0[3] as f32 / 2.55;
+                if ui::slider(ui, tr("Fill strength (%)"), &mut pct, 10.0..=100.0) { bg = Some(Rgba([b.0[0], b.0[1], b.0[2], (pct * 2.55).round() as u8])); }
+            }
+            // a frame: a shape or a speech bubble around the text
+            ui::section(ui, tr("Frame"), &p);
+            let mut frame = self.st.text_frame; let mut fc = self.st.frame_color; let mut fw = self.st.frame_w;
+            let mut c5 = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(egui::Button::new(tr("None")).selected(frame.is_none())).clicked() { frame = None; c5 = true; }
+                for k in TEXT_FRAMES {
+                    let name = match k { ShapeKind::Rect => "Box", ShapeKind::RoundRect => "Rounded box", ShapeKind::Ellipse => "Oval", ShapeKind::Bubble => "Speech bubble", ShapeKind::RoundBubble => "Round speech bubble", ShapeKind::Cloud => "Thought cloud", ShapeKind::Hexagon => "Hexagon", _ => "Slanted box" };
+                    if ui.add(egui::Button::new(tr(name)).selected(frame == Some(*k))).clicked() { frame = Some(*k); c5 = true; if bg.is_none() { bg = Some(Rgba::WHITE); } }
+                }
+            });
+            if frame.is_some() {
+                ui::row(ui, |ui| {
+                    ui.label(tr("Frame colour"));
+                    let mut c = rgba_c32(fc);
+                    if ui.color_edit_button_srgba(&mut c).changed() { fc = c32_rgba(c); c5 = true; }
+                });
+                if ui::slider(ui, tr("Frame thickness"), &mut fw, 0.0..=20.0) { c5 = true; }
+            }
+            if font != self.st.font || c1 || c2 || c3 || c4 || c5 || bg != self.st.text_bg {
                 self.st.font = font.clone(); self.st.text_size = size; self.st.bold = bold; self.st.outline = outline; self.st.text_bg = bg;
-                apply!(move |o: &mut Obj, _s: &Style| { if let Kind::Text { style, .. } = &mut o.kind { style.font = font.clone(); style.size = size; style.bold = bold; style.outline = outline; style.bg = bg; } });
+                self.st.outline_color = oc; self.st.outline_w = ow; self.st.text_frame = frame; self.st.frame_color = fc; self.st.frame_w = fw;
+                apply!(move |o: &mut Obj, _s: &Style| { if let Kind::Text { style, .. } = &mut o.kind {
+                    style.font = font.clone(); style.size = size; style.bold = bold; style.outline = outline; style.bg = bg;
+                    style.outline_color = oc; style.outline_w = ow; style.frame = frame; style.frame_color = fc; style.frame_w = fw;
+                } });
             }
             if let Some(id) = self.sel.or(self.editing) {
                 ui::section(ui, tr("Text"), &p);
@@ -1798,12 +1883,27 @@ impl LamhaApp {
         // ---- compose & upload
         let preview_key = if self.tool == Tool::RemoveColors && !self.crm.colors.is_empty() { self.update_crm_preview() } else { 0 };
         let rev = self.docs[ai].doc.rev;
-        let key = (ai, rev, preview_key);
+        // While one object is moved or resized, the rest of the picture stays as it is: draw that rest once,
+        // and only the moving object again on each mouse move. (Blur, pixelate and spotlight change what lies
+        // under them, so they still redraw everything.)
+        let moving = match (&self.drag, self.sel) {
+            (Some(Drag::Move { .. }) | Some(Drag::Handle { .. }), Some(id)) => Some(id),
+            (Some(Drag::New { id, .. }), _) => Some(*id),
+            _ => None,
+        }.filter(|id| self.obj(*id).map(|o| !matches!(o.kind, Kind::Blur { .. } | Kind::Spotlight { .. })).unwrap_or(false))
+         .filter(|_| preview_key == 0);
+        match (moving, self.live) {
+            (Some(id), Some((lid, _))) if lid == id => {}
+            (Some(id), _) => self.live = Some((id, rev)),
+            (None, _) => { self.live = None; self.live_tex = None; }
+        }
+        let key = match self.live { Some((id, r0)) => (ai, u64::MAX - id, r0 ^ 0x8000_0000_0000_0000), None => (ai, rev, preview_key) };
         if self.tex_key != key || self.tiles.is_empty() {
+            let hide = self.live.map(|(id, _)| id);
             let pm = {
                 let pv = if preview_key != 0 { self.crm.preview.clone() } else { None };
                 let dv = &mut self.docs[ai];
-                dv.doc.compose(None, pv.as_ref())
+                dv.doc.compose(hide, pv.as_ref())
             };
             // very large pictures (long scrolling captures) are shown in tiles, smaller than any graphics card limit
             let (w, h) = (pm.width(), pm.height());
@@ -1878,6 +1978,24 @@ impl LamhaApp {
             for (t, r) in &self.tiles {
                 let sr = Rect::from_min_max(to_scr(r.min), to_scr(r.max));
                 if sr.intersects(rect) { painter.image(t.id(), sr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE); }
+            }
+            // the object being moved, drawn on its own small layer
+            if let Some((id, _)) = self.live {
+                let size = self.docs[ai].doc.size();
+                if let Some(o) = self.obj(id).cloned() {
+                    match live_layer(&o, size.x, size.y) {
+                        Some((pm, r)) => {
+                            let ci = ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
+                            let opts = if zoom > 2.0 { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+                            let tex = match self.live_tex.take() { Some((mut t, _)) => { t.set(ci, opts); t } None => ctx.load_texture("live", ci, opts) };
+                            self.live_tex = Some((tex, r));
+                        }
+                        None => self.live_tex = None,
+                    }
+                }
+                if let Some((t, r)) = &self.live_tex {
+                    painter.image(t.id(), Rect::from_min_max(to_scr(r.min), to_scr(r.max)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
             }
         }
         if self.tool == Tool::Rotate {
@@ -2284,7 +2402,7 @@ impl LamhaApp {
                 if let Some(id) = self.hit(p, zoom) { if matches!(self.obj(id).map(|o| &o.kind), Some(Kind::Text { .. })) { self.sel = Some(id); self.editing = Some(id); self.docs[ai].doc.checkpoint(); self.load_style_from_sel(); return; } }
                 let id = self.new_id();
                 let st = &self.st;
-                let style = TextStyle { size: st.text_size, font: st.font.clone(), bold: st.bold, bg: st.text_bg, outline: st.outline };
+                let style = TextStyle { size: st.text_size, font: st.font.clone(), bold: st.bold, bg: st.text_bg, outline: st.outline, outline_color: st.outline_color, outline_w: st.outline_w, frame: st.text_frame, frame_color: st.frame_color, frame_w: st.frame_w };
                 let o = Obj { id, kind: Kind::Text { pos: pos2(p.x, p.y - st.text_size * 0.6), text: String::new(), style }, color: st.color, width: 1.0, dashed: false, shadow: st.shadow && st.text_bg.is_none(), opacity: st.opacity, rot: 0.0 };
                 let d = &mut self.docs[ai].doc;
                 d.checkpoint(); d.objs.push(o); d.touch();
@@ -2340,7 +2458,7 @@ impl LamhaApp {
             Obj { id, kind: Kind::Image { img, rect: Rect::from_min_size(Pos2::ZERO, vec2(w, h)), quad: None }, color: Rgba::BLACK, width: 0.0, dashed: false, shadow: false, opacity: self.wm_opacity, rot: 0.0 }
         } else {
             if self.wm_text.trim().is_empty() { return; }
-            let style = TextStyle { size: (dw.min(dh * 1.6) * self.wm_size / 100.0).max(10.0), font: text::default_font(), bold: true, bg: None, outline: false };
+            let style = TextStyle::plain((dw.min(dh * 1.6) * self.wm_size / 100.0).max(10.0), text::default_font(), true, None, false);
             Obj { id, kind: Kind::Text { pos: Pos2::ZERO, text: self.wm_text.clone(), style }, color: self.wm_color, width: 1.0, dashed: false, shadow: false, opacity: self.wm_opacity, rot: 0.0 }
         };
         let bb = o.bbox(render::text_size(&o));
@@ -2379,7 +2497,7 @@ impl LamhaApp {
         let (dw, dh) = (dv.doc.w() as f32, dv.doc.h() as f32);
         let size = (dw * self.cp_size / 100.0).max(12.0);
         let id = self.new_id();
-        let style = TextStyle { size, font: self.st.font.clone(), bold: false, bg: None, outline: false };
+        let style = TextStyle::plain(size, self.st.font.clone(), false, None, false);
         let mut o = Obj { id, kind: Kind::Text { pos: Pos2::ZERO, text: self.cp_text.clone(), style }, color: self.cp_color, width: 1.0, dashed: false, shadow: false, opacity: 1.0, rot: 0.0 };
         let bb = o.bbox(render::text_size(&o));
         let pad = size * 0.7;
@@ -2400,7 +2518,7 @@ impl LamhaApp {
         let win = |t: &str| egui::Window::new(egui::RichText::new(t).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).min_width(380.0);
         let dlg = std::mem::replace(&mut self.dialog, Dialog::None);
         // Esc closes any dialog (but first cancels a shortcut being typed)
-        if dlg != Dialog::None && self.rec_hk.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) { close = true; }
+        if dlg != Dialog::None && self.rec_hk.is_none() && self.esc_pass != ctx.cumulative_pass_nr() && ctx.input(|i| i.key_pressed(Key::Escape)) { close = true; }
         match &dlg {
             Dialog::None => {}
             Dialog::Resize => {
@@ -2603,6 +2721,8 @@ impl LamhaApp {
             }
             Dialog::Settings => { self.settings_dialog(ctx, &mut close); }
             Dialog::Update => { self.update_dialog(ctx, &mut close); }
+            Dialog::Print => { self.print_dialog(ctx, &mut close); }
+            Dialog::Help => { self.help_dialog(ctx, &mut close); }
             Dialog::CloseTab(i) => {
                 let i = *i;
                 win(tr("Close image")).show(ctx, |ui| ui::column(ui, |ui| {
@@ -2939,5 +3059,287 @@ fn apply_handle(o: &mut Obj, orig: &Obj, h: Handle, p: Pos2, shift: bool) {
             }
         }
         _ => {}
+    }
+}
+
+/// One object drawn alone on a layer just big enough for it (in document pixels), and where that layer goes
+fn live_layer(o: &Obj, doc_w: f32, doc_h: f32) -> Option<(Pixmap, Rect)> {
+    let bb = o.bbox(render::text_size(o));
+    let half = bb.size().length() / 2.0 + o.width * 2.0 + 24.0;
+    let area = Rect::from_center_size(bb.center(), Vec2::splat(half * 2.0)).intersect(Rect::from_min_size(Pos2::ZERO, vec2(doc_w, doc_h)));
+    if area.width() < 1.0 || area.height() < 1.0 { return None; }
+    let (x0, y0) = (area.min.x.floor(), area.min.y.floor());
+    let (w, h) = ((area.max.x.ceil() - x0) as u32, (area.max.y.ceil() - y0) as u32);
+    let mut pm = Pixmap::new(w.max(1), h.max(1))?;
+    let mut o2 = o.clone();
+    o2.translate(vec2(-x0, -y0));
+    let mut spot = false;
+    render::draw_object(&mut pm, &o2, doc_w, doc_h, &mut spot, std::slice::from_ref(&o2));
+    Some((pm, Rect::from_min_size(pos2(x0, y0), vec2(w as f32, h as f32))))
+}
+
+// ====================================================================== printing
+pub struct PrintUi {
+    printers: Vec<String>,
+    printer: usize,
+    /// the printer's own settings, when its settings window was used
+    devmode: Option<Vec<u8>>,
+    /// 0 this image, 1 all open images, 2 the ticked ones
+    which: u8,
+    chosen: Vec<bool>,
+    page: usize,
+    thumbs: Vec<(TextureHandle, u32, u32)>,
+}
+
+impl LamhaApp {
+    fn open_print(&mut self) {
+        if self.docs.is_empty() { return; }
+        self.finish_text();
+        let (printers, def) = platform::printers();
+        let printer = def.as_ref().and_then(|d| printers.iter().position(|p| p == d)).unwrap_or(0);
+        // small pictures of every open image for the preview
+        let mut thumbs = Vec::new();
+        for (i, dv) in self.docs.iter_mut().enumerate() {
+            let img = dv.doc.flatten();
+            let (w, h) = img.dimensions();
+            let k = (480.0 / w.max(h) as f32).min(1.0);
+            let small = if k < 1.0 { image::imageops::thumbnail(&img, ((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1)) } else { img };
+            let ci = ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
+            thumbs.push((self.shared.ctx.get().unwrap().load_texture(format!("pthumb{}", i), ci, TextureOptions::LINEAR), w, h));
+        }
+        let n = self.docs.len();
+        self.print = Some(PrintUi { printers, printer, devmode: None, which: if n > 1 { 1 } else { 0 }, chosen: vec![true; n], page: 0, thumbs });
+        self.dialog = Dialog::Print;
+    }
+    /// Which open images are printed, in order
+    fn print_list(&self) -> Vec<usize> {
+        let Some(pu) = &self.print else { return Vec::new() };
+        match pu.which { 0 => vec![self.active.min(self.docs.len().saturating_sub(1))], 1 => (0..self.docs.len()).collect(), _ => (0..self.docs.len()).filter(|i| pu.chosen.get(*i).copied().unwrap_or(false)).collect() }
+    }
+    fn print_dialog(&mut self, ctx: &egui::Context, close: &mut bool) {
+        use crate::print::{SizeMode, PAPERS};
+        let p = self.pal();
+        if self.print.is_none() { *close = true; return; }
+        let list = self.print_list();
+        let mut s = self.print_last.clone();
+        let mut do_print = false;
+        let mut settings_window = false;
+        let screen = ctx.content_rect();
+        // fit a small window too: the options scroll and the preview shrinks
+        let body_h = (screen.height() - 170.0).clamp(260.0, 560.0);
+        egui::Window::new(egui::RichText::new(tr("Print")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width((screen.width() - 60.0).clamp(560.0, 860.0));
+            let dir = if i18n::rtl() { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
+            let row_w = ui.available_width();
+            ui.allocate_ui_with_layout(vec2(row_w, body_h), dir, |ui| {
+                ui.set_max_height(body_h);
+                // ---- the choices
+                ui.allocate_ui(vec2(440.0, body_h), |ui| {
+                    egui::ScrollArea::vertical().id_salt("print_opts").max_height(body_h).show(ui, |ui| ui::column(ui, |ui| {
+                        ui.set_width(420.0);
+                        let pu = self.print.as_mut().unwrap();
+                        ui::section(ui, tr("Printer"), &p);
+                        if pu.printers.is_empty() {
+                            ui.label(egui::RichText::new(tr("No printer was found.")).color(p.danger));
+                        } else {
+                            ui::row(ui, |ui| {
+                                let cur = pu.printers.get(pu.printer).cloned().unwrap_or_default();
+                                let mut pick = pu.printer;
+                                egui::ComboBox::from_id_salt("printer").selected_text(cur).width(260.0).show_ui(ui, |ui| { for (i, n) in pu.printers.iter().enumerate() { ui.selectable_value(&mut pick, i, n); } });
+                                if pick != pu.printer { pu.printer = pick; pu.devmode = None; }
+                                if ui.button(tr("Printer settings")).clicked() { settings_window = true; }
+                            });
+                        }
+                        ui::section(ui, tr("Images"), &p);
+                        let n = self.docs.len();
+                        let mut which = pu.which;
+                        ui::seg(ui, &mut which, &[(0u8, tr("This image")), (1, &i18n::trf("All open images ({})", &[&n])), (2, tr("Choose"))]);
+                        if which != pu.which { pu.which = which; pu.page = 0; }
+                        if pu.which == 2 {
+                            for (i, d) in self.docs.iter().enumerate() {
+                                if let Some(c) = pu.chosen.get_mut(i) { ui::check(ui, c, &d.doc.name); }
+                            }
+                        }
+                        ui::section(ui, tr("Paper"), &p);
+                        ui::row(ui, |ui| {
+                            egui::ComboBox::from_id_salt("paper").selected_text(PAPERS[s.paper].0).width(110.0).show_ui(ui, |ui| { for (i, pp) in PAPERS.iter().enumerate() { ui.selectable_value(&mut s.paper, i, pp.0); } });
+                            ui::seg(ui, &mut s.landscape, &[(false, tr("Portrait")), (true, tr("Landscape"))]);
+                        });
+                        ui::row(ui, |ui| {
+                            ui.label(tr("Copies"));
+                            ui.add(egui::DragValue::new(&mut s.copies).range(1..=99));
+                            ui.add_space(12.0);
+                            ui.label(tr("Margin (mm)"));
+                            ui.add(egui::DragValue::new(&mut s.margin_mm).range(0.0..=40.0).speed(0.5));
+                        });
+                        ui::section(ui, tr("Images on each page"), &p);
+                        ui::seg(ui, &mut s.per_page, &[(1u32, "1"), (2, "2"), (3, "3"), (4, "4"), (6, "6"), (8, "8"), (9, "9")]);
+                        if matches!(s.per_page, 2 | 3) { ui::seg(ui, &mut s.side_by_side, &[(true, tr("Side by side")), (false, tr("One under another"))]); }
+                        if s.per_page > 1 {
+                            ui::row(ui, |ui| { ui.label(tr("Space between (mm)")); ui.add(egui::DragValue::new(&mut s.gap_mm).range(0.0..=30.0).speed(0.5)); });
+                        }
+                        ui::section(ui, tr("Image size"), &p);
+                        ui::seg(ui, &mut s.size, &[(SizeMode::Fit, tr("Fit")), (SizeMode::Fill, tr("Fill (cut edges)")), (SizeMode::HalfPage, tr("Half page")), (SizeMode::QuarterPage, tr("Quarter page")), (SizeMode::Actual, tr("Actual size")), (SizeMode::Custom, tr("Custom"))]);
+                        if s.size == SizeMode::Custom {
+                            ui::row(ui, |ui| {
+                                ui.label(tr("Width (cm)")); ui.add(egui::DragValue::new(&mut s.custom_w_cm).range(1.0..=100.0).speed(0.1));
+                                ui.label(tr("Height (cm)")); ui.add(egui::DragValue::new(&mut s.custom_h_cm).range(1.0..=100.0).speed(0.1));
+                            });
+                        }
+                        ui::section(ui, tr("More"), &p);
+                        ui::check(ui, &mut s.captions, tr("File name under each image"));
+                        ui::check(ui, &mut s.cut_lines, tr("Cutting lines around each image"));
+                        ui::check(ui, &mut s.gray, tr("Black and white"));
+                    }));
+                });
+                ui.separator();
+                // ---- the preview
+                ui.vertical(|ui| {
+                    let pu = self.print.as_mut().unwrap();
+                    let sizes: Vec<(u32, u32)> = list.iter().map(|i| pu.thumbs.get(*i).map(|t| (t.1, t.2)).unwrap_or((1, 1))).collect();
+                    let pages = crate::print::layout(&s, &sizes);
+                    if pu.page >= pages.len() { pu.page = pages.len().saturating_sub(1); }
+                    let (pw, ph) = s.page_mm();
+                    let pv_w = (ui.available_width() - 10.0).clamp(160.0, 380.0);
+                    let pv_h = body_h - 40.0;
+                    let k = ((pv_w - 20.0) / pw).min((pv_h - 20.0) / ph);
+                    let (rect, _) = ui.allocate_exact_size(vec2(pv_w, pv_h), Sense::hover());
+                    let page_r = Rect::from_center_size(rect.center(), vec2(pw * k, ph * k));
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(page_r.translate(vec2(0.0, 3.0)), 2.0, Color32::from_black_alpha(50));
+                    painter.rect_filled(page_r, 2.0, Color32::WHITE);
+                    let mm = |q: Pos2| pos2(page_r.min.x + q.x * k, page_r.min.y + q.y * k);
+                    if let Some(page) = pages.get(pu.page) {
+                        for pl in page {
+                            let Some(&doc_i) = list.get(pl.image) else { continue };
+                            let Some((t, _, _)) = pu.thumbs.get(doc_i) else { continue };
+                            let tint = if s.gray { Color32::from_gray(255) } else { Color32::WHITE };
+                            painter.image(t.id(), Rect::from_min_max(mm(pl.dest.min), mm(pl.dest.max)), pl.src, tint);
+                            if s.cut_lines { painter.rect_stroke(Rect::from_min_max(mm(pl.cell.min), mm(pl.cell.max)), 0.0, Stroke::new(1.0_f32, Color32::from_gray(170)), StrokeKind::Inside); }
+                            if s.captions {
+                                let name = self.docs.get(doc_i).map(|d| d.doc.name.clone()).unwrap_or_default();
+                                painter.text(pos2((mm(pl.cell.min).x + mm(pl.cell.max).x) / 2.0, mm(pl.cell.max).y - 2.0), Align2::CENTER_BOTTOM, name, FontId::proportional(9.0), Color32::from_gray(80));
+                            }
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let total = pages.len().max(1);
+                        if ui.add_enabled(pu.page > 0, egui::Button::new("<")).clicked() { pu.page -= 1; }
+                        ui.label(i18n::trf("Page {} of {}", &[&(pu.page + 1), &total]));
+                        if ui.add_enabled(pu.page + 1 < total, egui::Button::new(">")).clicked() { pu.page += 1; }
+                        ui.label(egui::RichText::new(i18n::trf("Sheets to print: {}", &[&(total as u32 * s.copies)])).color(p.text2));
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            ui::row(ui, |ui| {
+                let can = !list.is_empty() && !self.print.as_ref().map(|p| p.printers.is_empty()).unwrap_or(true);
+                if ui.add_enabled(can, egui::Button::new(egui::RichText::new(tr("Print")).color(Color32::WHITE)).fill(p.accent).min_size(vec2(110.0, 30.0))).clicked() { do_print = true; }
+                if ui::button(ui, tr("Cancel")).clicked() { *close = true; }
+            });
+        });
+        if s != self.print_last { self.print_last = s.clone(); }
+        if settings_window {
+            if let Some(pu) = self.print.as_mut() {
+                if let Some(name) = pu.printers.get(pu.printer).cloned() {
+                    if let Some((dm, land, paper, copies)) = platform::printer_settings_window(&self.shared, &name, &s, pu.devmode.as_deref()) {
+                        pu.devmode = Some(dm);
+                        self.print_last.landscape = land;
+                        self.print_last.copies = copies;
+                        if let Some(i) = PAPERS.iter().position(|p| p.3 == paper) { self.print_last.paper = i; }
+                    }
+                }
+            }
+        }
+        if do_print {
+            let pu = self.print.as_ref().unwrap();
+            let name = pu.printers.get(pu.printer).cloned().unwrap_or_default();
+            let devmode = pu.devmode.clone();
+            let mut images = Vec::new();
+            for &i in &list { let dv = &mut self.docs[i]; let img = dv.doc.flatten(); let (w, h) = img.dimensions(); images.push((img.into_raw(), w, h, dv.doc.name.clone())); }
+            let sizes: Vec<(u32, u32)> = images.iter().map(|i| (i.1, i.2)).collect();
+            let pages = crate::print::layout(&s, &sizes);
+            let title = if images.len() == 1 { images[0].3.clone() } else { "Lamha".into() };
+            let sh = self.shared.clone();
+            let count = pages.len();
+            std::thread::spawn(move || {
+                match platform::print_pages(&name, &s, devmode.as_deref(), &pages, &images, &title) {
+                    Ok(()) => sh.toast(i18n::trf("Sent {} pages to the printer", &[&count])),
+                    Err(e) => sh.toast(format!("{} {}", i18n::raw("Printing did not work:"), e)),
+                }
+            });
+            *close = true;
+        }
+        if *close { self.print = None; }
+    }
+}
+
+// ====================================================================== the guide
+impl LamhaApp {
+    fn help_dialog(&mut self, ctx: &egui::Context, close: &mut bool) {
+        use crate::help::TOPICS;
+        let p = self.pal();
+        let ar = i18n::is_ar();
+        let title = |t: &crate::help::Topic| if ar { i18n::vis(t.ar) } else { t.en.to_string() };
+        let mut open = true;
+        let screen = ctx.content_rect();
+        egui::Window::new(egui::RichText::new(tr("How to use Lamha")).font(ui::bold(15.5))).open(&mut open).collapsible(false).resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size(vec2((screen.width() - 80.0).clamp(420.0, 900.0), (screen.height() - 140.0).clamp(300.0, 620.0))).show(ctx, |ui| {
+            let h = ui.available_height();
+            ui.horizontal(|ui| {
+                ui.add(self.icon("i_help", 16.0));
+                ui.add(egui::TextEdit::singleline(&mut self.help_find).hint_text(tr("Search the guide")).desired_width(260.0));
+                if !self.help_find.is_empty() && ui.small_button("x").clicked() { self.help_find.clear(); }
+            });
+            ui.add_space(4.0);
+            let find = self.help_find.trim().to_lowercase();
+            let dir = if i18n::rtl() { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
+            ui.with_layout(dir, |ui| {
+                // topics
+                if find.is_empty() {
+                    let col = egui::Layout::top_down(if i18n::rtl() { egui::Align::Max } else { egui::Align::Min });
+                    ui.allocate_ui_with_layout(vec2(210.0, h - 40.0), col, |ui| {
+                        egui::ScrollArea::vertical().id_salt("help_topics").show(ui, |ui| ui.with_layout(col, |ui| {
+                            ui.set_width(200.0);
+                            for (i, t) in TOPICS.iter().enumerate() {
+                                let b = egui::Button::new(title(t)).selected(self.help_topic == i).frame_when_inactive(false).min_size(vec2(200.0, 28.0));
+                                if ui.add(b).clicked() { self.help_topic = i; }
+                            }
+                        }));
+                    });
+                    ui.separator();
+                }
+                // the text
+                let col = egui::Layout::top_down(if i18n::rtl() { egui::Align::Max } else { egui::Align::Min });
+                let w = ui.available_width();
+                ui.allocate_ui_with_layout(vec2(w, h - 40.0), col, |ui| {
+                    egui::ScrollArea::vertical().id_salt(("help_text", self.help_topic, find.is_empty())).max_height(h - 40.0).show(ui, |ui| ui.with_layout(col, |ui| {
+                        ui.set_width(w - 16.0);
+                        let show = |ui: &mut egui::Ui, t: &crate::help::Topic, lines: Vec<&(&str, &str)>| {
+                            ui.label(egui::RichText::new(title(t)).font(ui::bold(16.0)).color(p.accent));
+                            ui.add_space(4.0);
+                            for (en, a) in lines {
+                                ui::para_text(ui, &format!("•  {}", if ar { *a } else { *en }), p.text);
+                                ui.add_space(5.0);
+                            }
+                            ui.add_space(8.0);
+                        };
+                        if find.is_empty() {
+                            let t = &TOPICS[self.help_topic.min(TOPICS.len() - 1)];
+                            show(ui, t, t.lines.iter().collect());
+                        } else {
+                            let mut any = false;
+                            for t in TOPICS {
+                                let hit = |x: &str| x.to_lowercase().contains(&find);
+                                let lines: Vec<_> = t.lines.iter().filter(|(e, a)| hit(e) || hit(a) || hit(t.en) || hit(t.ar)).collect();
+                                if !lines.is_empty() { any = true; show(ui, t, lines); }
+                            }
+                            if !any { ui.label(egui::RichText::new(tr("Nothing matches your search.")).color(p.text2)); }
+                        }
+                    }));
+                });
+            });
+        });
+        if !open { *close = true; }
     }
 }

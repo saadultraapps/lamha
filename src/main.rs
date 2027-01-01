@@ -7,6 +7,8 @@ mod obj;
 mod ops;
 mod pdf;
 mod platform;
+mod print;
+mod help;
 mod render;
 mod selftest;
 mod text;

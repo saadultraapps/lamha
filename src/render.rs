@@ -47,9 +47,22 @@ pub fn text_layout(s: &str, font: &str, bold: bool, size: f32) -> Arc<text::Layo
 pub fn text_size(o: &Obj) -> Option<Vec2> {
     if let Kind::Text { text, style, .. } = &o.kind {
         let l = text_layout(if text.is_empty() { " " } else { text }, &style.font, style.bold, style.size);
-        let pad = if style.bg.is_some() { style.size * 0.3 } else { 0.0 };
-        Some(Vec2::new(l.width + pad * 2.0, l.height + pad * 2.0))
+        let (w, h, _, _) = text_box(l.width, l.height, style);
+        Some(Vec2::new(w, h))
     } else { None }
+}
+/// The box a text takes, with its fill or frame: (width, height, text x offset, text y offset)
+pub fn text_box(tw: f32, th: f32, style: &TextStyle) -> (f32, f32, f32, f32) {
+    let s = style.size;
+    match style.frame {
+        None => { let p = if style.bg.is_some() { s * 0.3 } else { 0.0 }; (tw + p * 2.0, th + p * 2.0, p, p) }
+        Some(ShapeKind::Ellipse) => { let (w, h) = (tw * 1.42 + s * 0.6, th * 1.42 + s * 0.5); (w, h, (w - tw) / 2.0, (h - th) / 2.0) }
+        Some(ShapeKind::Bubble) => { let p = s * 0.45; let (w, bh) = (tw + p * 2.0, th + p * 2.0); (w, bh / 0.75, p, p) }
+        Some(ShapeKind::RoundBubble) => { let (w, bh) = (tw * 1.42 + s * 0.6, th * 1.42 + s * 0.5); (w, bh / 0.8, (w - tw) / 2.0, (bh - th) / 2.0) }
+        Some(ShapeKind::Cloud) => { let (w, h) = (tw * 1.55 + s * 1.2, th * 1.9 + s * 1.2); (w, h, (w - tw) / 2.0, h * 0.55 - th / 2.0) }
+        Some(ShapeKind::Hexagon) | Some(ShapeKind::Parallelogram) => { let p = s * 0.45; let w = tw + p * 2.0 + th * 0.9; (w, th + p * 2.0, (w - tw) / 2.0, p) }
+        Some(_) => { let p = s * 0.45; (tw + p * 2.0, th + p * 2.0, p, p) }
+    }
 }
 
 // ------------------------------------------------------------------ geometry builders
@@ -447,20 +460,47 @@ pub fn draw_object(pm: &mut Pixmap, o: &Obj, doc_w: f32, doc_h: f32, spot_done: 
         Kind::Text { pos, text, style } => {
             if text.is_empty() { return; }
             let l = text_layout(text, &style.font, style.bold, style.size);
-            let pad = if style.bg.is_some() { style.size * 0.3 } else { 0.0 };
-            let bw = l.width + pad * 2.0; let bh = l.height + pad * 2.0;
+            let (bw, bh, ox, oy) = text_box(l.width, l.height, style);
             let left = if o.rtl_text() { pos.x - bw } else { pos.x };
-            if let Some(bg) = style.bg {
-                let mut pb = PathBuilder::new(); round_rect(&mut pb, Rect::from_min_size(pos2(left, pos.y), Vec2::new(bw, bh)), style.size * 0.22);
-                if let Some(p) = pb.finish() { pm.fill_path(&p, &paint(bg, 1.0), FillRule::Winding, tf, None); }
+            let boxr = Rect::from_min_size(pos2(left, pos.y), Vec2::new(bw, bh));
+            match style.frame {
+                None => if let Some(bg) = style.bg {
+                    let mut pb = PathBuilder::new(); round_rect(&mut pb, boxr, style.size * 0.22);
+                    if let Some(p) = pb.finish() { pm.fill_path(&p, &paint(bg, 1.0), FillRule::Winding, tf, None); }
+                },
+                Some(kind) => {
+                    let fw = style.frame_w.max(0.0);
+                    let inner = boxr.shrink(fw / 2.0 + 0.5);
+                    if let (Some(p), _) = shape_path(kind, inner, fw) {
+                        let stroke = Stroke { width: fw, line_join: LineJoin::Round, line_cap: LineCap::Round, ..Default::default() };
+                        if o.shadow { pm.fill_path(&p, &paint(Rgba([0, 0, 0, 60]), 1.0), FillRule::Winding, Transform::from_translate(fw + 2.0, fw + 3.0), None); }
+                        if kind == ShapeKind::Cloud {
+                            // the outline of joined circles: a thick stroke, then the fill over the inside lines
+                            // fill first, then only the outer edge of the circles, so a see-through fill shows no inner lines
+                            if let Some(bg) = style.bg { pm.fill_path(&p, &paint(bg, 1.0), FillRule::Winding, tf, None); }
+                            if fw > 0.0 {
+                                if let Some(mut layer) = Pixmap::new(pm.width(), pm.height()) {
+                                    let mut s2 = stroke.clone(); s2.width = fw * 2.0;
+                                    layer.stroke_path(&p, &paint(style.frame_color, 1.0), &s2, tf, None);
+                                    let mut clear = Paint::default(); clear.blend_mode = BlendMode::Clear; clear.anti_alias = true;
+                                    layer.fill_path(&p, &clear, FillRule::Winding, tf, None);
+                                    pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                                }
+                            }
+                        } else {
+                            if let Some(bg) = style.bg { pm.fill_path(&p, &paint(bg, 1.0), FillRule::Winding, tf, None); }
+                            if fw > 0.0 { pm.stroke_path(&p, &paint(style.frame_color, 1.0), &stroke, tf, None); }
+                        }
+                    }
+                }
             }
-            if let Some(path) = text::text_path(&l, left + pad, pos.y + pad) {
-                if o.shadow && style.bg.is_none() {
+            if let Some(path) = text::text_path(&l, left + ox, pos.y + oy) {
+                if o.shadow && style.bg.is_none() && style.frame.is_none() {
                     pm.fill_path(&path, &paint(Rgba([0, 0, 0, 90]), 1.0), FillRule::Winding, Transform::from_translate(style.size * 0.04 + 1.0, style.size * 0.05 + 1.0), None);
                 }
                 if style.outline {
-                    let oc = o.color.contrast();
-                    let s = Stroke { width: (style.size * 0.12).max(2.0), line_join: LineJoin::Round, ..Default::default() };
+                    let oc = style.outline_color.unwrap_or_else(|| o.color.contrast());
+                    let s = Stroke { width: (style.size * style.outline_w).max(1.5), line_join: LineJoin::Round, ..Default::default() };
                     pm.stroke_path(&path, &paint(oc, 1.0), &s, tf, None);
                 }
                 pm.fill_path(&path, &paint(o.color, 1.0), FillRule::Winding, tf, None);
@@ -532,4 +572,34 @@ pub fn compose(base: &Pixmap, objs: &[Obj], opts: &RenderOpts) -> Pixmap {
     let visible: Vec<Obj> = objs.iter().filter(|o| Some(o.id) != opts.hide).cloned().collect();
     for o in &visible { draw_object(&mut pm, o, w, h, &mut spot, &visible); }
     pm
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::obj::*;
+    use eframe::egui::{pos2, Rect};
+    /// cargo test --release drag_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn drag_cost() {
+        let base = tiny_skia::Pixmap::new(3840, 2160).unwrap();
+        let mut objs = Vec::new();
+        for i in 0..12 {
+            let x = 100.0 + i as f32 * 250.0;
+            objs.push(Obj { id: i, kind: Kind::Shape { rect: Rect::from_min_size(pos2(x, 300.0), eframe::egui::vec2(200.0, 150.0)), shape: ShapeKind::Rect, fill: None }, color: Rgba::RED, width: 6.0, dashed: false, shadow: true, opacity: 1.0, rot: 0.0 });
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..5 { let pm = compose(&base, &objs, &RenderOpts { hide: None, base_override: None }); let v = pm.data().to_vec(); std::hint::black_box(v); }
+        eprintln!("whole picture each move: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0 / 5.0);
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            let o = &objs[3]; let bb = o.bbox(None);
+            let mut pm = tiny_skia::Pixmap::new(bb.width() as u32 + 100, bb.height() as u32 + 100).unwrap();
+            let mut o2 = o.clone(); o2.translate(-bb.min.to_vec2() + eframe::egui::vec2(50.0, 50.0));
+            let mut s = false; draw_object(&mut pm, &o2, 3840.0, 2160.0, &mut s, &[]);
+            std::hint::black_box(pm.data().to_vec());
+        }
+        eprintln!("moving object only: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 5.0);
+    }
 }
