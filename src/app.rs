@@ -294,7 +294,8 @@ impl LamhaApp {
         match image::open(p) {
             Ok(i) => {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Image".into());
-                let img = match fit { Some((w, h)) => { let big = i.to_rgba8(); drop(i); image::imageops::thumbnail(&big, w, h) } None => i.to_rgba8() };
+                // into_rgba8 takes the pixels over when they already are RGBA, with no second copy
+                let img = match fit { Some((w, h)) => { let big = i.into_rgba8(); image::imageops::thumbnail(&big, w, h) } None => i.into_rgba8() };
                 let smaller = fit.is_some();
                 self.add_doc(img, &name, Some(p.to_path_buf()));
                 // the smaller copy never overwrites the original by a plain Save
@@ -992,9 +993,22 @@ impl LamhaApp {
     fn request_close_tab(&mut self, i: usize) {
         if self.docs.get(i).map(|d| d.doc.dirty).unwrap_or(false) { self.dialog = Dialog::CloseTab(i); } else { self.close_tab(i); }
     }
+    /// Let go of the pictures kept for showing an image (drawn picture, screen tiles, previews, estimates)
+    fn release_view(&mut self) {
+        self.drawn = None; self.tiles.clear(); self.tile_px.clear(); self.job = None; self.live_tex = None; self.live = None;
+        self.cm_preview = None; self.crm.preview = None; self.size_est = None; self.size_job = None;
+        self.tex_key = (usize::MAX, 0, 0); self.tiles_dirty = true;
+    }
     fn close_tab(&mut self, i: usize) {
         self.finish_text();
         if i < self.docs.len() { self.docs.remove(i); }
+        // the pictures kept for the closed image go with it; the ones of a later image move down one place
+        match self.drawn.as_ref().map(|d| d.doc) {
+            Some(d) if d == i || self.docs.is_empty() => self.release_view(),
+            Some(d) if d > i => { if let Some(dr) = self.drawn.as_mut() { dr.doc -= 1; } }
+            _ => {}
+        }
+        if self.docs.is_empty() { self.release_view(); }
         if self.active >= self.docs.len() { self.active = self.docs.len().saturating_sub(1); }
         self.sel = None; self.tex_key = (usize::MAX, 0, 0); self.crop = None; self.quad = None;
         if self.docs.is_empty() { self.tool = Tool::Select; }
@@ -1333,13 +1347,22 @@ impl LamhaApp {
                 let dv = &self.docs[ai];
                 let base = dv.doc.base_pm_ready().map(Ok).unwrap_or_else(|| Err(dv.doc.base.clone()));
                 let objs = dv.doc.objs.clone();
+                let plain = dv.doc.base.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let ext = fmt.clone();
                 std::thread::Builder::new().name("size".into()).spawn(move || {
-                    let pm = match base { Ok(b) => b, Err(img) => Arc::new(render::image_to_pixmap(&img)) };
-                    let img = render::pixmap_to_image(&render::compose(&pm, &objs, &render::RenderOpts { hide: None, base_override: None }));
+                    // with nothing drawn on it, the image is saved as it is: no copies needed
+                    let owned;
+                    let img: &RgbaImage = if objs.is_empty() { drop(base); &plain } else {
+                        drop(plain);
+                        let pm = match base { Ok(b) => b, Err(img) => Arc::new(render::image_to_pixmap(&img)) };
+                        let composed = render::compose(&pm, &objs, &render::RenderOpts { hide: None, base_override: None });
+                        drop(pm);
+                        owned = render::pixmap_to_image(&composed);
+                        &owned
+                    };
                     let path = std::env::temp_dir().join(format!("lamha-size-{}.{}", std::process::id(), ext));
-                    let n = save_image(&img, &path, &ex).ok().and_then(|_| std::fs::metadata(&path).ok()).map(|m| m.len());
+                    let n = save_image(img, &path, &ex).ok().and_then(|_| std::fs::metadata(&path).ok()).map(|m| m.len());
                     let _ = std::fs::remove_file(&path);
                     let _ = tx.send(n);
                 }).ok()?;

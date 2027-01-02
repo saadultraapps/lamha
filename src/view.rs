@@ -14,7 +14,8 @@ pub struct Drawn {
     pub doc: usize,
     pub base: Arc<Pixmap>,
     pub objs: Vec<Obj>,
-    pub pm: Pixmap,
+    /// the finished picture; with no items on it, it is the image itself (no second copy)
+    pub pm: Arc<Pixmap>,
     /// the image the drawable picture was made from here (to hand it back to the document)
     pub from_img: Option<Arc<image::RgbaImage>>,
 }
@@ -96,7 +97,8 @@ pub fn full_from(doc: usize, base: Result<Arc<Pixmap>, Arc<image::RgbaImage>>, o
 }
 /// Draw everything
 pub fn full(doc: usize, base: Arc<Pixmap>, objs: Vec<Obj>) -> Drawn {
-    let pm = render::compose(&base, &objs, &render::RenderOpts { hide: None, base_override: None });
+    // nothing drawn on the image: share it instead of keeping a copy (a copy is made at the first item)
+    let pm = if objs.is_empty() { base.clone() } else { Arc::new(render::compose(&base, &objs, &render::RenderOpts { hide: None, base_override: None })) };
     Drawn { doc, base, objs, pm, from_img: None }
 }
 
@@ -111,7 +113,7 @@ pub fn area(d: &mut Drawn, base: &Arc<Pixmap>, objs: &[Obj], r: IntRect) {
     let moved: Vec<Obj> = objs.iter().filter(|o| matches!(o.kind, Kind::Spotlight { .. }) || reach(o).intersects(rr)).map(|o| { let mut o2 = o.clone(); o2.translate(shift); o2 }).collect();
     let mut spot = false;
     for o in &moved { render::draw_object(&mut sub, o, w, h, &mut spot, &moved); }
-    d.pm.draw_pixmap(r.x(), r.y(), sub.as_ref(), &PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() }, Transform::identity(), None);
+    Arc::make_mut(&mut d.pm).draw_pixmap(r.x(), r.y(), sub.as_ref(), &PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() }, Transform::identity(), None);
     d.objs = objs.to_vec();
 }
 
