@@ -396,9 +396,8 @@ pub fn install_update(target: &str, version: &str, old_pid: Option<u32>) -> i32 
         let o = wz(&old.to_string_lossy());
         if std::fs::remove_file(&old).is_err() {
             MoveFileExW(o.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
-            if let Some(pid) = old_pid {
-                let _ = std::process::Command::new(&me).arg("--remove-old").arg(&old).arg(pid.to_string()).spawn();
-            }
+            // older versions do not say which process they are (0): then it simply keeps trying for a while
+            let _ = std::process::Command::new(&me).arg("--remove-old").arg(&old).arg(old_pid.unwrap_or(0).to_string()).spawn();
         }
         let mut key: HKEY = std::ptr::null_mut();
         let path = wz("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Lamha");
@@ -1316,12 +1315,12 @@ pub fn remove_old(path: &str, pid: &str) -> i32 {
     // only ever this one file
     if !path.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("Lamha.old.exe")).unwrap_or(false) { return 2; }
     unsafe {
-        if let Ok(pid) = pid.parse::<u32>() {
+        if let Some(pid) = pid.parse::<u32>().ok().filter(|p| *p != 0) {
             let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
             if !h.is_null() { WaitForSingleObject(h, 120_000); CloseHandle(h); }
         }
     }
-    for _ in 0..40 {
+    for _ in 0..90 {
         if std::fs::remove_file(&path).is_ok() || !path.exists() { return 0; }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
