@@ -335,6 +335,10 @@ pub fn log_crashes() {
             crate::log(&format!("CRASH code {:#010x} at address {:#x}", rec.ExceptionCode as u32, addr));
         }
         let _ = base;
+        let code = rec.ExceptionCode as u32;
+        crate::crashlog::add("Crash", &format!("{} (code {:#010x})", crate::crashlog::code_name(code), code));
+        // the entry is written: the "closed unexpectedly" mark would only repeat it
+        crate::crashlog::clean_exit();
         0 // EXCEPTION_CONTINUE_SEARCH: Windows still shows its own report
     }
     unsafe { windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(filter)); }
@@ -477,6 +481,8 @@ unsafe extern "system" fn agent_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             do_capture(kind, lp as u32); 0
         }
         WM_APP_HOTKEYS => { register_hotkeys(h, false); 0 }
+        // Windows is shutting down or signing out: that ends Lamha too, but it is not a crash
+        WM_ENDSESSION => { if wp != 0 { crate::crashlog::clean_exit(); } 0 }
         WM_APP_SUSPEND => { if wp == 1 { for id in 1..=7 { UnregisterHotKey(h, id); } } else { register_hotkeys(h, false); } 0 }
         WM_APP_NOTIFY => { let b = Box::from_raw(lp as *mut Vec<u16>); balloon(h, &String::from_utf16_lossy(&b[..b.len().saturating_sub(1)])); 0 }
         WM_APP_QUIT => { let nid = tray_data(h); Shell_NotifyIconW(NIM_DELETE, &nid); PostQuitMessage(0); 0 }
@@ -487,8 +493,8 @@ unsafe extern "system" fn agent_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let s = String::from_utf16_lossy(std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2));
                 for p in s.split('\n') {
                     let p = std::path::PathBuf::from(p);
-                    if crate::pdf_read::is_pdf(&p) { sh.push(Incoming { img: image::RgbaImage::new(0, 0), name: String::new(), path: Some(p.clone()), autosaved: false }); continue; }
-                    if let Ok(i) = image::open(&p) { sh.push(Incoming { img: i.to_rgba8(), name: p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(), path: Some(p.clone()), autosaved: false }); }
+                    // the editor opens it, so it can ask about PDF pages and very large pictures
+                    sh.push(Incoming { img: image::RgbaImage::new(0, 0), name: String::new(), path: Some(p.clone()), autosaved: false });
                 }
             }
             show_editor(sh); 1
@@ -1325,4 +1331,37 @@ pub fn remove_old(path: &str, pid: &str) -> i32 {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     1
+}
+
+/// Is the program with this process number still running?
+pub fn process_running(pid: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 { return false; }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return false; }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == 259 // STILL_ACTIVE
+    }
+}
+/// Memory this copy uses (bytes)
+pub fn memory_used() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0 { Some(c.PagefileUsage as u64) } else { None }
+    }
+}
+/// Memory still free on this PC (bytes)
+pub fn memory_free() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m) != 0 { Some(m.ullAvailPhys) } else { None }
+    }
 }

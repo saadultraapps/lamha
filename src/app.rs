@@ -67,7 +67,7 @@ enum Drag {
 struct ColorRm { region: Option<Rect>, colors: Vec<Rgba>, tol: f32, soft: f32, key: u64, preview: Option<Arc<Pixmap>>, active: bool }
 
 #[derive(PartialEq)]
-enum Dialog { None, Update, Print, Help, Resize, Canvas, Colors, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
+enum Dialog { None, Update, Print, Help, Resize, Canvas, Colors, Pending, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
 
 pub struct LamhaApp {
     shared: Arc<Shared>,
@@ -99,6 +99,9 @@ pub struct LamhaApp {
     live_shift: Vec2,
     /// the first file tab shown when not all fit
     tab_first: usize,
+    /// files waiting for a choice before they open, and that choice
+    pending: std::collections::VecDeque<Pending>,
+    pend_pick: u8, pend_one: usize, pend_text: String,
     /// about how big the picture would be saved: (what it was worked out for, bytes), the one being worked out, and when the picture last changed
     size_est: Option<(SizeKey, u64)>,
     size_job: Option<(SizeKey, std::sync::mpsc::Receiver<Option<u64>>)>,
@@ -177,7 +180,7 @@ impl LamhaApp {
                 stamp_shape: StampShape::Circle, stamp_style: StampStyle::Solid, fmt: NumFmt::Digits, stamp_size: 44.0,
                 blur: 10.0, pixel: 12.0, spot_dim: 0.6, spot_ellipse: false, hl_color: Rgba([255, 235, 59, 255]), hl_width: 22.0, pen_width: 5.0,
             },
-            sel: None, drag: None, editing: None, next_id: 1, tiles: Vec::new(), tex_key: (usize::MAX, 0, 0), drawn: None, view_k: 0, tile_px: Vec::new(), job: None, tiles_dirty: false, live: None, live_tex: None, live_shift: Vec2::ZERO, tab_first: 0, size_est: None, size_job: None, size_seen: (SizeKey::default(), Instant::now()), print: None, print_last: Default::default(), help_topic: 0, help_find: String::new(), esc_pass: u64::MAX,
+            sel: None, drag: None, editing: None, next_id: 1, tiles: Vec::new(), tex_key: (usize::MAX, 0, 0), drawn: None, view_k: 0, tile_px: Vec::new(), job: None, tiles_dirty: false, live: None, live_tex: None, live_shift: Vec2::ZERO, tab_first: 0, pending: Default::default(), pend_pick: 0, pend_one: 1, pend_text: String::new(), size_est: None, size_job: None, size_seen: (SizeKey::default(), Instant::now()), print: None, print_last: Default::default(), help_topic: 0, help_find: String::new(), esc_pass: u64::MAX,
             crop: None, crop_obj: None, area: None, area_clear: false, rot_deg: 0.0, rot_crop: false, canv: None, ctrl_down: false, quad: None, crm: ColorRm { tol: 12.0, soft: 8.0, ..Default::default() }, cm_mode: 0, cm_amount: 100.0, cm_preview: None, dialog: Dialog::None, toast: None,
             icons: HashMap::new(), clipboard: arboard::Clipboard::new().ok(), last_style_ckpt: None, space_pan: false, hover_doc: None, dark: false,
             d_w: 0, d_h: 0, d_keep: true, d_pct: 100.0, d_pad: [40; 4], d_pad_each: false, d_pad_color: Some(Rgba::WHITE), cv_mode: 0, cv_w: 0, cv_h: 0, cv_anchor: 4, cv_unit: 0, cv_dpi: 96.0,
@@ -270,32 +273,160 @@ impl LamhaApp {
         if matches!(self.tool, Tool::Crop | Tool::Perspective | Tool::RemoveColors | Tool::Rotate | Tool::Canvas) { self.tool = Tool::Select; }
     }
     pub fn open_path(&mut self, p: &Path) {
-        if crate::pdf_read::is_pdf(p) { self.open_pdf(p); return; }
+        crate::crashlog::doing(&format!("opening {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        if crate::pdf_read::is_pdf(p) {
+            match crate::pdf_read::page_sizes(p) {
+                Ok(sizes) if sizes.len() == 1 => self.open_pdf_pages(p, &[0]),
+                Ok(sizes) => { self.pending.push_back(Pending::Pdf { path: p.to_path_buf(), sizes }); }
+                Err(e) => self.say(i18n::trf("Could not open {}: {}", &[&p.display(), &e])),
+            }
+            return;
+        }
+        // a very large picture: ask first, before it is read
+        let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if let Ok((w, h)) = image::image_dimensions(p) {
+            if w as u64 * h as u64 > BIG_PIXELS || bytes > BIG_BYTES { self.pending.push_back(Pending::Big { path: p.to_path_buf(), w, h, bytes }); return; }
+        }
+        self.open_image(p, None);
+    }
+    /// Read a picture, as it is or shrunk to `fit` pixels
+    fn open_image(&mut self, p: &Path, fit: Option<(u32, u32)>) {
         match image::open(p) {
-            Ok(i) => { let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Image".into()); self.add_doc(i.to_rgba8(), &name, Some(p.to_path_buf())); }
+            Ok(i) => {
+                let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Image".into());
+                let img = match fit { Some((w, h)) => { let big = i.to_rgba8(); drop(i); image::imageops::thumbnail(&big, w, h) } None => i.to_rgba8() };
+                let smaller = fit.is_some();
+                self.add_doc(img, &name, Some(p.to_path_buf()));
+                // the smaller copy never overwrites the original by a plain Save
+                if smaller { if let Some(d) = self.cur() { d.doc.source_path = None; d.doc.name = format!("{}_smaller", name); } }
+            }
             Err(e) => self.say(i18n::trf("Could not open {}: {}", &[&p.display(), &e])),
         }
     }
-    /// Every page of a PDF opens as its own image; saving one of them saves them all back into one PDF
-    fn open_pdf(&mut self, p: &Path) {
-        match crate::pdf_read::read_pdf(p) {
-            Ok((pages, total)) => {
+    /// Chosen pages of a PDF open as images; saving one of them saves them all back into one PDF
+    fn open_pdf_pages(&mut self, p: &Path, pages: &[usize]) {
+        match crate::pdf_read::read_pages(p, pages) {
+            Ok(list) => {
                 let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "PDF".into());
                 let group = self.new_id();
-                let n = pages.len();
+                let n = list.len();
                 let first = self.docs.len();
-                for (i, pg) in pages.into_iter().enumerate() {
-                    let name = if n > 1 { format!("{} p{}", stem, i + 1) } else { stem.clone() };
+                let many = pages.len() > 1 || crate::pdf_read::page_sizes(p).map(|s| s.len() > 1).unwrap_or(false);
+                for (i, pg) in list {
+                    let name = if many { format!("{} p{}", stem, i + 1) } else { stem.clone() };
                     self.add_doc(pg.img, &name, Some(p.to_path_buf()));
                     if let Some(d) = self.cur() { d.doc.pdf = Some(crate::doc::PdfOrigin { file: p.to_path_buf(), group, page: i, pt_w: pg.pt_w, pt_h: pg.pt_h }); }
                 }
                 // show the first page
                 if n > 0 { self.active = first; }
-                if total > n { self.say(i18n::trf("Opened the first {} of {} pages", &[&n, &total])); }
-                else if n > 1 { self.say(i18n::trf("Opened {} pages. Saving any page saves them all as one PDF.", &[&n])); }
+                if n > 1 { self.say(i18n::trf("Opened {} pages. Saving any page saves them all as one PDF.", &[&n])); }
             }
             Err(e) => self.say(i18n::trf("Could not open {}: {}", &[&p.display(), &e])),
         }
+    }
+    /// The window for the first file waiting for a choice
+    fn pending_dialog(&mut self, ctx: &egui::Context, enter: bool, close: &mut bool) {
+        let p = self.pal();
+        let Some(item) = self.pending.front().cloned() else { *close = true; return };
+        // anchored by its top, so it does not jump while its contents change
+        let top = (ctx.content_rect().height() * 0.22).max(40.0);
+        let win = |t: &str| egui::Window::new(egui::RichText::new(t).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_TOP, [0.0, top]).min_width(420.0).max_width(460.0);
+        let free = crate::crashlog::free_mb();
+        let mb = |v: u64| if v >= 1024 { format!("{:.1} GB", v as f64 / 1024.0) } else { format!("{} MB", v) };
+        let mut act: Option<u8> = None; // 1 open, 2 skip
+        match &item {
+            Pending::Big { path, w, h, bytes } => {
+                let (w, h, bytes) = (*w, *h, *bytes);
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let px = w as f64 * h as f64;
+                // the picture, its drawable copy and the copy on screen
+                let need = (px * 12.0 / 1_048_576.0) as u64;
+                let k = (SMALL_COPY_PIXELS / px).sqrt().min(1.0);
+                let (sw, sh) = (((w as f64) * k).round().max(1.0) as u32, ((h as f64) * k).round().max(1.0) as u32);
+                win(tr("Large picture")).show(ctx, |ui| ui::column(ui, |ui| {
+                    ui.label(egui::RichText::new(i18n::vis(&name)).strong());
+                    let file = if bytes >= 1_048_576 { mb(bytes / 1_048_576) } else { format!("{} KB", (bytes / 1024).max(1)) };
+                    ui.label(i18n::trf("{} × {} pixels ({} million), file {}", &[&w, &h, &format!("{:.0}", px / 1e6), &file]));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(i18n::trf("Editing it needs about {} of memory, and Lamha may become slow.", &[&mb(need)])).color(Color32::from_rgb(230, 150, 30)));
+                    if let Some(f) = free { if need > f * 8 / 10 { ui.label(egui::RichText::new(i18n::trf("This PC has about {} of memory free now, so it may not fit.", &[&mb(f)])).color(p.danger)); } }
+                    ui.add_space(6.0);
+                    ui::seg(ui, &mut self.pend_pick, &[(0u8, tr("Open a smaller copy")), (1u8, tr("Open as it is"))]);
+                    ui.label(egui::RichText::new(if self.pend_pick == 0 { i18n::trf("The copy is {} × {} pixels. The original file is not changed.", &[&sw, &sh]) } else { tr("Full size, best for small details.").into() }).color(p.text2));
+                    ui.add_space(8.0);
+                    ui::row(ui, |ui| {
+                        if ui::primary_key(ui, tr("Open"), &p, enter, true) { act = Some(1); }
+                        if ui::cancel_key(ui, tr("Don't open")).clicked() { act = Some(2); }
+                    });
+                }));
+                if act == Some(1) {
+                    let path = path.clone();
+                    let fit = if self.pend_pick == 0 { Some((sw, sh)) } else { None };
+                    self.pending.pop_front();
+                    crate::crashlog::doing(&format!("opening a large picture {}x{}", w, h));
+                    self.open_image(&path, fit);
+                }
+            }
+            Pending::Pdf { path, sizes } => {
+                let total = sizes.len();
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let mut chosen: Option<Vec<usize>> = None;
+                let mut bad = false;
+                let mut enter_box = false;
+                win(tr("Open PDF")).show(ctx, |ui| ui::column(ui, |ui| {
+                    ui.label(egui::RichText::new(i18n::vis(&name)).strong());
+                    ui.label(i18n::trf("{} pages", &[&total]));
+                    ui.add_space(4.0);
+                    ui::seg(ui, &mut self.pend_pick, &[(0u8, tr("All pages")), (1u8, tr("One page")), (2u8, tr("Some pages"))]);
+                    ui.add_space(4.0);
+                    match self.pend_pick {
+                        1 => {
+                            ui::row(ui, |ui| { ui.label(tr("Page")); ui::stepper(ui, &mut self.pend_one, 1..=total, 1); ui.label(i18n::trf("of {}", &[&total])); });
+                            chosen = Some(vec![self.pend_one.clamp(1, total) - 1]);
+                        }
+                        2 => {
+                            ui.label(tr("Pages, for example 1-3, 5, 8"));
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.pend_text).desired_width(260.0).hint_text("1-3, 5"));
+                            if self.pend_text.is_empty() && !r.has_focus() && !r.lost_focus() { r.request_focus(); }
+                            // Enter in the box opens the pages
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { enter_box = true; }
+                            chosen = crate::pdf_read::parse_pages(&self.pend_text, total);
+                            if chosen.is_none() && !self.pend_text.trim().is_empty() { bad = true; ui.label(egui::RichText::new(i18n::trf("Use page numbers from 1 to {}, with commas and dashes.", &[&total])).color(p.danger)); }
+                        }
+                        _ => chosen = Some((0..total).collect()),
+                    }
+                    let n = chosen.as_ref().map(|c| c.len()).unwrap_or(0);
+                    let need = chosen.as_ref().map(|c| crate::pdf_read::memory_mb(sizes, c)).unwrap_or(0);
+                    let too_many = n > crate::pdf_read::MAX_PAGES || need > crate::pdf_read::MAX_MB || free.map(|f| need > f * 8 / 10).unwrap_or(false);
+                    if n > 0 {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(if n == 1 { i18n::trf("1 page, about {} of memory", &[&mb(need)]) } else { i18n::trf("{} pages, about {} of memory", &[&n, &mb(need)]) }).color(p.text2));
+                        if too_many {
+                            ui.label(egui::RichText::new(i18n::trf("That is more than Lamha can open at once ({} pages at most, and the memory this PC has free). Choose fewer pages, then open the rest later.", &[&crate::pdf_read::MAX_PAGES])).color(p.danger));
+                        } else if n > crate::pdf_read::EASY_PAGES || need > crate::pdf_read::EASY_MB {
+                            ui.label(egui::RichText::new(tr("This many pages may make Lamha slow. Opening fewer pages at a time is smoother.")).color(Color32::from_rgb(230, 150, 30)));
+                        }
+                    }
+                    if n > 0 && n < total { ui::para(ui, "Saving makes a new PDF with only the opened pages (name_edited.pdf). The original file is not changed.", p.text2); }
+                    ui.add_space(8.0);
+                    let ok = n > 0 && !too_many && !bad;
+                    ui::row(ui, |ui| {
+                        if ui::primary_key(ui, tr("Open"), &p, enter || (enter_box && ok), ok) { act = Some(1); }
+                        if ui::cancel_key(ui, tr("Don't open")).clicked() { act = Some(2); }
+                    });
+                }));
+                if act == Some(1) {
+                    if let Some(c) = chosen {
+                        let path = path.clone();
+                        self.pending.pop_front();
+                        crate::crashlog::doing(&format!("opening {} PDF pages", c.len()));
+                        self.open_pdf_pages(&path, &c);
+                    }
+                }
+            }
+        }
+        if act == Some(2) { self.pending.pop_front(); }
+        if act.is_some() { self.pend_pick = 0; self.pend_one = 1; self.pend_text.clear(); if self.pending.is_empty() { *close = true; } }
     }
     /// Save all open pages of the PDF that this image came from, in page order, with their own paper sizes
     fn save_pdf_group(&mut self, group: u64, path: &Path) -> Result<usize, String> {
@@ -629,6 +760,13 @@ impl LamhaApp {
         if self.shared.update_prompt.swap(false, std::sync::atomic::Ordering::SeqCst) && self.dialog == Dialog::None { self.dialog = Dialog::Update; }
         self.track_window(ctx);
         self.drain_incoming();
+        if self.dialog == Dialog::None && !self.pending.is_empty() { self.dialog = Dialog::Pending; }
+        // keep the note of what is open up to date, for the problem log
+        {
+            let mut st = crate::crashlog::State { images: self.docs.len(), ..Default::default() };
+            for d in &self.docs { let (w, h) = (d.doc.w(), d.doc.h()); st.pixels += w as u64 * h as u64; if w as u64 * h as u64 > st.biggest.0 as u64 * st.biggest.1 as u64 { st.biggest = (w, h); } }
+            crate::crashlog::set_state(st);
+        }
         // dropped files
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for p in dropped { if is_image(&p) || crate::pdf_read::is_pdf(&p) { self.open_path(&p); } }
@@ -1251,6 +1389,16 @@ impl LamhaApp {
         ui::row(ui, |ui| {
             ui.label(egui::RichText::new(tr("Email")).color(p.text2));
             if ui.link(EMAIL).on_hover_text(tr("Copy email")).clicked() { ui.ctx().copy_text(EMAIL.into()); self.say(tr("Copied").into()); }
+        });
+        ui.add_space(8.0);
+        ui::section(ui, tr("Problem log"), &p);
+        let n = crate::crashlog::count();
+        ui::para(ui, "When Lamha crashes or closes unexpectedly, it writes what happened and what was open into a table (errors.csv), so the problem can be found and fixed later.", p.text2);
+        ui.label(if n == 0 { tr("No problems recorded.").to_string() } else { i18n::trf("{} problems recorded.", &[&n]) });
+        ui::row(ui, |ui| {
+            if ui.add_enabled(n > 0, egui::Button::new(tr("Open the problem log"))).clicked() { platform::open_file(&crate::crashlog::table_path()); }
+            if ui.button(tr("Show the folder")).clicked() { platform::reveal_file(&crate::crashlog::table_path()); }
+            if ui.add_enabled(n > 0, egui::Button::new(tr("Clear"))).clicked() { crate::crashlog::clear(); }
         });
     }
     fn logo(&mut self, ctx: &egui::Context) -> TextureHandle {
@@ -2962,6 +3110,12 @@ impl LamhaApp {
                     });
                 }));
             }
+            Dialog::Pending => {
+                // Esc skips this file
+                let esc = close;
+                self.pending_dialog(ctx, enter, &mut close);
+                if esc { self.pending.pop_front(); self.pend_pick = 0; }
+            }
             Dialog::Colors => {
                 let w = egui::Window::new(egui::RichText::new(tr("Colours")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-20.0, 90.0]).min_width(340.0);
                 w.show(ctx, |ui| ui::column(ui, |ui| {
@@ -3537,6 +3691,20 @@ fn size_field(ui: &mut egui::Ui, px: &mut u32, unit: u8, dpi: f32, whole: u32, m
     if changed { *px = (*px).clamp(min, max); }
     changed
 }
+
+/// A file that needs a choice before it opens
+#[derive(Clone)]
+enum Pending {
+    /// a picture so large that it may make Lamha slow
+    Big { path: PathBuf, w: u32, h: u32, bytes: u64 },
+    /// a PDF with more than one page: which pages to open
+    Pdf { path: PathBuf, sizes: Vec<(f32, f32)> },
+}
+/// Pictures above this many pixels, or files above this size, get a warning before they open
+const BIG_PIXELS: u64 = 30_000_000;
+const BIG_BYTES: u64 = 60 * 1_048_576;
+/// A smaller copy of a large picture has about this many pixels
+const SMALL_COPY_PIXELS: f64 = 24_000_000.0;
 
 /// What a size estimate was worked out for
 #[derive(Clone, Default, PartialEq)]

@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod app;
 mod config;
+mod crashlog;
 mod doc;
 mod i18n;
 mod obj;
@@ -78,6 +79,7 @@ fn main() {
         let loc = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
         let msg = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
         log(&format!("PANIC in {}: {}{}", std::thread::current().name().unwrap_or("thread"), msg, loc));
+        crashlog::add("Program error", &format!("{}{} ({})", msg, loc, std::thread::current().name().unwrap_or("thread")));
     }));
     #[cfg(windows)]
     if args.len() > 3 && args[1] == "--install-update" { std::process::exit(win::install_update(&args[2], &args[3], args.get(4).and_then(|p| p.parse().ok()))); }
@@ -98,16 +100,16 @@ fn main() {
         log("no other copy is running");
     }
     let hidden = args.iter().any(|a| a == "--hidden");
+    // the last copy did not close normally: it goes into the table of problems, and the editor says so
+    let crashed_before = crashlog::start();
     let settings = config::Settings::load();
     i18n::set_lang(&settings.lang);
     // keep the start-with-Windows entry pointing at this copy (and at the new name)
     if settings.start_with_windows { platform::set_autostart(true); }
     let shared = platform::Shared::new(settings);
-    for f in &files {
-        // a PDF is read by the editor itself (it can have many pages)
-        if pdf_read::is_pdf(f) { shared.push(platform::Incoming { img: image::RgbaImage::new(0, 0), name: String::new(), path: Some(f.clone()), autosaved: false }); continue; }
-        if let Ok(i) = image::open(f) { shared.push(platform::Incoming { img: i.to_rgba8(), name: f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), path: Some(f.clone()), autosaved: false }); }
-    }
+    // files are opened by the editor itself: it asks which pages of a PDF, and warns about a very large picture
+    for f in &files { shared.push(platform::Incoming { img: image::RgbaImage::new(0, 0), name: String::new(), path: Some(f.clone()), autosaved: false }); }
+    if crashed_before { shared.toast(i18n::raw("Lamha did not close normally last time. The details were saved in the problem log (Settings > About).").to_string()); }
     log(&format!("settings loaded, start hidden: {}", hidden));
     platform::start(shared.clone());
     log("tray icon and shortcuts ready");
@@ -168,6 +170,7 @@ fn main() {
         Err(p) => Some(p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "crash".into())),
     };
     shared.quit.store(true, std::sync::atomic::Ordering::SeqCst);
+    crashlog::clean_exit();
     #[cfg(windows)]
     win::shutdown();
     match err {
