@@ -64,7 +64,7 @@ enum Drag {
 }
 
 #[derive(Default)]
-struct ColorRm { region: Option<Rect>, colors: Vec<Rgba>, tol: f32, soft: f32, key: u64, preview: Option<Arc<Pixmap>>, active: bool }
+struct ColorRm { region: Option<Rect>, colors: Vec<Rgba>, tol: f32, soft: f32, key: u64, preview: Option<Arc<RgbaImage>>, active: bool }
 
 #[derive(PartialEq)]
 enum Dialog { None, Update, Print, Help, Resize, Canvas, Colors, Pending, Border, Watermark, Caption, Merge, Settings, SaveAll, CloseTab(usize), Quit, AfterSave { path: PathBuf, count: usize } }
@@ -124,7 +124,7 @@ pub struct LamhaApp {
     quad: Option<[Pos2; 4]>,
     crm: ColorRm,
     /// the colours window: which look, how strong, and its preview (key, picture)
-    cm_mode: usize, cm_amount: f32, cm_preview: Option<(u64, Arc<Pixmap>)>,
+    cm_mode: usize, cm_amount: f32, cm_preview: Option<(u64, Arc<RgbaImage>)>,
     dialog: Dialog,
     toast: Option<(String, Instant)>,
     icons: HashMap<String, TextureHandle>,
@@ -331,7 +331,7 @@ impl LamhaApp {
         let Some(item) = self.pending.front().cloned() else { *close = true; return };
         // anchored by its top, so it does not jump while its contents change
         let top = (ctx.content_rect().height() * 0.22).max(40.0);
-        let win = |t: &str| egui::Window::new(egui::RichText::new(t).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_TOP, [0.0, top]).min_width(420.0).max_width(460.0);
+        let win = |t: &str| egui::Window::new(egui::RichText::new(t).font(ui::bold(15.5))).collapsible(false).resizable(false).pivot(Align2::CENTER_TOP).default_pos(ui::spot(ctx, Align2::CENTER_TOP, [0.0, top])).constrain(true).min_width(420.0).max_width(460.0);
         let free = crate::crashlog::free_mb();
         let mb = |v: u64| if v >= 1024 { format!("{:.1} GB", v as f64 / 1024.0) } else { format!("{} MB", v) };
         let mut act: Option<u8> = None; // 1 open, 2 skip
@@ -1345,7 +1345,6 @@ impl LamhaApp {
             let since = self.size_seen.1.elapsed();
             if since >= wait {
                 let dv = &self.docs[ai];
-                let base = dv.doc.base_pm_ready().map(Ok).unwrap_or_else(|| Err(dv.doc.base.clone()));
                 let objs = dv.doc.objs.clone();
                 let plain = dv.doc.base.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -1353,12 +1352,12 @@ impl LamhaApp {
                 std::thread::Builder::new().name("size".into()).spawn(move || {
                     // with nothing drawn on it, the image is saved as it is: no copies needed
                     let owned;
-                    let img: &RgbaImage = if objs.is_empty() { drop(base); &plain } else {
+                    let img: &RgbaImage = if objs.is_empty() { &plain } else {
+                        let mut pm = render::image_to_pixmap(&plain);
                         drop(plain);
-                        let pm = match base { Ok(b) => b, Err(img) => Arc::new(render::image_to_pixmap(&img)) };
-                        let composed = render::compose(&pm, &objs, &render::RenderOpts { hide: None, base_override: None });
+                        render::draw_all(&mut pm, &objs);
+                        owned = render::pixmap_to_image(&pm);
                         drop(pm);
-                        owned = render::pixmap_to_image(&composed);
                         &owned
                     };
                     let path = std::env::temp_dir().join(format!("lamha-size-{}.{}", std::process::id(), ext));
@@ -1963,7 +1962,7 @@ impl LamhaApp {
         let p = self.pal();
         let st = crate::update::state(&self.shared);
         let unsaved = self.docs.iter().any(|d| d.doc.dirty);
-        egui::Window::new(egui::RichText::new(tr("Update Lamha")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).min_width(420.0).show(ctx, |ui| ui::column(ui, |ui| {
+        egui::Window::new(egui::RichText::new(tr("Update Lamha")).font(ui::bold(15.5))).collapsible(false).resizable(false).pivot(Align2::CENTER_CENTER).default_pos(ui::spot(ctx, Align2::CENTER_CENTER, [0.0, 0.0])).constrain(true).min_width(420.0).show(ctx, |ui| ui::column(ui, |ui| {
             ui.set_width(420.0);
             match &st {
                 UpState::Available(r) => {
@@ -2351,7 +2350,6 @@ impl LamhaApp {
         if let Some((_, rx)) = &self.job {
             match rx.try_recv() {
                 Ok(d) => {
-                    if let (Some(dv), Some(img)) = (self.docs.get_mut(d.doc), d.from_img.as_ref()) { dv.doc.adopt_base_pm(img, &d.base); }
                     self.drawn = Some(d); self.job = None; self.tiles_dirty = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.job = None; }
@@ -2366,21 +2364,18 @@ impl LamhaApp {
             let t_start = Instant::now();
             let hide = self.live.map(|(id, _)| id);
             let big = (iw as u64 * ih as u64) > 6_000_000;
-            // the image as a drawable picture: for a big one that conversion also runs on the other thread
-            let pv = if self.dialog == Dialog::Colors { self.cm_preview.as_ref().map(|(_, p)| p.clone()) } else { self.crm.preview.clone() };
-            let base: Result<Arc<Pixmap>, Arc<RgbaImage>> = match (preview_key != 0, pv) {
-                (true, Some(pv)) => Ok(pv),
-                _ => match self.docs[ai].doc.base_pm_ready() { Some(b) => Ok(b), None if big => Err(self.docs[ai].doc.base.clone()), None => Ok(self.docs[ai].doc.base_pixmap()) },
-            };
+            // the image shown: the document's own, or the preview of a change not applied yet
+            let pv = if preview_key == 0 { None } else if self.dialog == Dialog::Colors { self.cm_preview.as_ref().map(|(_, p)| p.clone()) } else { self.crm.preview.clone() };
+            let img: Arc<RgbaImage> = pv.unwrap_or_else(|| self.docs[ai].doc.base.clone());
             let visible: Vec<Obj> = self.docs[ai].doc.objs.iter().filter(|o| Some(o.id) != hide).cloned().collect();
             let mut relayout = self.tiles_dirty || self.tiles.is_empty() || self.view_k != want_k;
             let mut waiting = false;
             let edit = if preview_key == 0 { self.docs[ai].doc.base_edit } else { None };
-            let plan = match &base { Ok(b) => crate::view::plan(self.drawn.as_ref(), ai, b, edit, &visible), Err(_) => crate::view::Plan::Full };
+            let plan = crate::view::plan(self.drawn.as_ref(), ai, &img, edit, &visible);
             match plan {
                 crate::view::Plan::Nothing => {}
                 crate::view::Plan::Area(r) => {
-                    if let (Some(d), Ok(b)) = (self.drawn.as_mut(), &base) { crate::view::area(d, b, &visible, r); }
+                    if let Some(d) = self.drawn.as_mut() { crate::view::area(d, &img, &visible, r); }
                     if !relayout {
                         // send only the changed part of each tile it touches (tiles not made yet are made from the new picture later)
                         let b = 1i32 << self.view_k;
@@ -2389,7 +2384,7 @@ impl LamhaApp {
                                 let Some((Some(t), _)) = self.tiles.get_mut(idx) else { continue };
                                 let img_r = tiny_skia::IntRect::from_xywh(tp.x() * b, tp.y() * b, tp.width() * b as u32, tp.height() * b as u32);
                                 let Some(inter) = img_r.and_then(|t| t.intersect(&r)) else { continue };
-                                let (px, w, h, sx, sy) = crate::view::shrink(&d.pm, self.view_k, inter);
+                                let (px, w, h, sx, sy) = d.shrink(self.view_k, inter);
                                 if w == 0 || h == 0 { continue; }
                                 let ci = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px);
                                 t.set_partial([(sx as i32 - tp.x()).max(0) as usize, (sy as i32 - tp.y()).max(0) as usize], ci, opts);
@@ -2398,23 +2393,24 @@ impl LamhaApp {
                     }
                 }
                 crate::view::Plan::Full => {
-                    if big {
+                    // a big image with items on it is drawn on another thread; with no items there is nothing to draw
+                    if big && !visible.is_empty() {
                         // drawn on another thread: the window keeps working, and the new picture shows when it is ready
                         if self.job.as_ref().map(|(k, _)| *k != key).unwrap_or(true) {
                             let (tx, rx) = std::sync::mpsc::channel();
                             let c2 = ctx.clone();
-                            let vis = visible.clone(); let b2 = base.clone();
-                            std::thread::spawn(move || { let d = crate::view::full_from(ai, b2, vis); let _ = tx.send(d); c2.request_repaint(); });
+                            let vis = visible.clone(); let b2 = img.clone();
+                            std::thread::spawn(move || { let d = crate::view::full(ai, b2, vis); let _ = tx.send(d); c2.request_repaint(); });
                             self.job = Some((key, rx));
                         }
                         // another picture's tiles must not stay on screen meanwhile
                         // the same picture (even with its image changed): the old tiles stay on screen until the new ones are ready
-                        let same = self.drawn.as_ref().map(|d| d.doc == ai && d.pm.width() == iw && d.pm.height() == ih).unwrap_or(false);
+                        let same = self.drawn.as_ref().map(|d| d.doc == ai && d.width() == iw && d.height() == ih).unwrap_or(false);
                         if !same { self.tiles.clear(); self.tile_px.clear(); }
                         waiting = true;
                         relayout = false;
-                    } else if let Ok(b) = base.clone() {
-                        self.drawn = Some(crate::view::full(ai, b, visible.clone()));
+                    } else {
+                        self.drawn = Some(crate::view::full(ai, img.clone(), visible.clone()));
                         relayout = true;
                     }
                 }
@@ -2454,7 +2450,7 @@ impl LamhaApp {
                 if !all && !sr.intersects(rect) { continue; }
                 let Some(tp) = self.tile_px.get(idx) else { continue };
                 let Some(src) = tiny_skia::IntRect::from_xywh(tp.x() * b, tp.y() * b, (tp.width() * b as u32).min(iw - (tp.x() * b) as u32), (tp.height() * b as u32).min(ih - (tp.y() * b) as u32)) else { continue };
-                let (px, w, h, _, _) = crate::view::shrink(&d.pm, self.view_k, src);
+                let (px, w, h, _, _) = d.shrink(self.view_k, src);
                 let ci = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &px);
                 *t = Some(ctx.load_texture(format!("doc{}", idx), ci, opts));
                 made += 1;
@@ -2703,7 +2699,7 @@ impl LamhaApp {
         if self.cm_preview.as_ref().map(|(pk, _)| *pk) != Some(k) {
             let mode = ops::COLOR_MODES.get(self.cm_mode).map(|m| m.0).unwrap_or("gray");
             let img = ops::color_mode(&d.doc.base, mode, self.cm_amount);
-            self.cm_preview = Some((k, Arc::new(render::image_to_pixmap(&img))));
+            self.cm_preview = Some((k, Arc::new(img)));
         }
         k
     }
@@ -2717,7 +2713,7 @@ impl LamhaApp {
         if k != self.crm.key || self.crm.preview.is_none() {
             let d = &self.docs[self.active].doc;
             let img = ops::remove_colors(&d.base, self.crm.region, &self.crm.colors, self.crm.tol, self.crm.soft);
-            self.crm.preview = Some(Arc::new(render::image_to_pixmap(&img)));
+            self.crm.preview = Some(Arc::new(img));
             self.crm.key = k;
         }
         k
@@ -2964,11 +2960,11 @@ impl LamhaApp {
                 }
             }
             Tool::Eyedrop | Tool::RemoveColors => {
-                if let Some(pm) = self.drawn.as_ref().map(|d| &d.pm) {
+                if let Some(dr) = self.drawn.as_ref() {
                     let (x, y) = (p.x.floor() as i64, p.y.floor() as i64);
                     // pick from the original pixels when removing colours
                     let c = if self.tool == Tool::RemoveColors { let b = &self.docs[ai].doc.base; if x >= 0 && y >= 0 && (x as u32) < b.width() && (y as u32) < b.height() { let q = b.get_pixel(x as u32, y as u32); Some(Rgba([q[0], q[1], q[2], 255])) } else { None } }
-                        else if x >= 0 && y >= 0 && (x as u32) < pm.width() && (y as u32) < pm.height() { let q = pm.pixel(x as u32, y as u32).unwrap().demultiply(); Some(Rgba([q.red(), q.green(), q.blue(), 255])) } else { None };
+                        else if x >= 0 && y >= 0 { dr.pixel(x as u32, y as u32).map(|q| Rgba([q[0], q[1], q[2], 255])) } else { None };
                     if let Some(c) = c {
                         if self.tool == Tool::Eyedrop {
                             self.st.color = c;
@@ -3023,7 +3019,7 @@ impl LamhaApp {
                 y += sy; row += 1;
             }
             if let Some(d) = self.cur() {
-                let mut pm = (*d.doc.base_pixmap()).clone();
+                let mut pm = d.doc.base_pixmap();
                 let mut s = false;
                 for c in &list { render::draw_object(&mut pm, c, dw, dh, &mut s, &[]); }
                 d.doc.checkpoint();
@@ -3064,7 +3060,7 @@ impl LamhaApp {
     fn dialogs(&mut self, ctx: &egui::Context) {
         let mut close = false;
         let p = self.pal();
-        let win = |t: &str| egui::Window::new(egui::RichText::new(t).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).min_width(380.0);
+        let win = |t: &str| egui::Window::new(egui::RichText::new(t).font(ui::bold(15.5))).collapsible(false).resizable(false).pivot(Align2::CENTER_CENTER).default_pos(ui::spot(ctx, Align2::CENTER_CENTER, [0.0, 0.0])).constrain(true).min_width(380.0);
         let dlg = std::mem::replace(&mut self.dialog, Dialog::None);
         // Esc closes any dialog (but first cancels a shortcut being typed)
         if dlg != Dialog::None && self.rec_hk.is_none() && self.esc_pass != ctx.cumulative_pass_nr() && ctx.input(|i| i.key_pressed(Key::Escape)) { close = true; }
@@ -3140,7 +3136,7 @@ impl LamhaApp {
                 if esc { self.pending.pop_front(); self.pend_pick = 0; }
             }
             Dialog::Colors => {
-                let w = egui::Window::new(egui::RichText::new(tr("Colours")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::RIGHT_TOP, [-20.0, 90.0]).min_width(340.0);
+                let w = egui::Window::new(egui::RichText::new(tr("Colours")).font(ui::bold(15.5))).collapsible(false).resizable(false).pivot(Align2::RIGHT_TOP).default_pos(ui::spot(ctx, Align2::RIGHT_TOP, [-20.0, 90.0])).constrain(true).min_width(340.0);
                 w.show(ctx, |ui| ui::column(ui, |ui| {
                     ui::para(ui, "Changes the colours of the picture. Arrows, text and other items keep theirs.", p.text2);
                     ui.add_space(4.0);
@@ -3351,7 +3347,7 @@ impl LamhaApp {
         let mut want_update = false;
         let status = self.shared.hk_status.lock().unwrap().clone();
         let saved = self.shared.settings.lock().unwrap().clone();
-        let win = egui::Window::new(egui::RichText::new(tr("Settings")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).min_width(520.0).max_height(ctx.content_rect().height() - 80.0);
+        let win = egui::Window::new(egui::RichText::new(tr("Settings")).font(ui::bold(15.5))).collapsible(false).resizable(false).pivot(Align2::CENTER_CENTER).default_pos(ui::spot(ctx, Align2::CENTER_CENTER, [0.0, 0.0])).constrain(true).min_width(520.0).max_height(ctx.content_rect().height() - 80.0);
         win.show(ctx, |ui| {
             // the settings, grouped by subject
             ui::seg(ui, &mut self.set_tab, &[(0u8, tr("General")), (1u8, tr("Capture")), (2u8, tr("Shortcuts")), (3u8, tr("Saving")), (4u8, tr("Tool bar and mouse")), (5u8, tr("About"))]);
@@ -3784,7 +3780,7 @@ impl LamhaApp {
         let screen = ctx.content_rect();
         // fit a small window too: the options scroll and the preview shrinks
         let body_h = (screen.height() - 170.0).clamp(260.0, 560.0);
-        egui::Window::new(egui::RichText::new(tr("Print")).font(ui::bold(15.5))).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        egui::Window::new(egui::RichText::new(tr("Print")).font(ui::bold(15.5))).collapsible(false).resizable(false).pivot(Align2::CENTER_CENTER).default_pos(ui::spot(ctx, Align2::CENTER_CENTER, [0.0, 0.0])).constrain(true).show(ctx, |ui| {
             ui.set_width((screen.width() - 60.0).clamp(560.0, 860.0));
             let dir = if i18n::rtl() { egui::Layout::right_to_left(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Min) };
             let row_w = ui.available_width();
@@ -3995,7 +3991,7 @@ impl LamhaApp {
         let mut open = true;
         let screen = ctx.content_rect();
         egui::Window::new(egui::RichText::new(tr("How to use Lamha")).font(ui::bold(15.5))).open(&mut open).collapsible(false).resizable(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0]).fixed_size(vec2((screen.width() - 80.0).clamp(420.0, 900.0), (screen.height() - 140.0).clamp(300.0, 620.0))).show(ctx, |ui| {
+            .pivot(Align2::CENTER_CENTER).default_pos(ui::spot(ctx, Align2::CENTER_CENTER, [0.0, 0.0])).constrain(true).fixed_size(vec2((screen.width() - 80.0).clamp(420.0, 900.0), (screen.height() - 140.0).clamp(300.0, 620.0))).show(ctx, |ui| {
             let h = ui.available_height();
             ui.horizontal(|ui| {
                 ui.add(self.icon("i_help", 16.0));

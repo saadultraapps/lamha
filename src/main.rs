@@ -102,6 +102,8 @@ fn main() {
     let hidden = args.iter().any(|a| a == "--hidden");
     // the last copy did not close normally: it goes into the table of problems, and the editor says so
     let crashed_before = crashlog::start();
+    // undo files left by a copy that did not close normally
+    doc::undo_cleanup_old();
     let settings = config::Settings::load();
     i18n::set_lang(&settings.lang);
     // keep the start-with-Windows entry pointing at this copy (and at the new name)
@@ -171,6 +173,7 @@ fn main() {
     };
     shared.quit.store(true, std::sync::atomic::Ordering::SeqCst);
     crashlog::clean_exit();
+    doc::undo_cleanup_own();
     #[cfg(windows)]
     win::shutdown();
     match err {

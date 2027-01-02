@@ -610,6 +610,12 @@ pub fn compose(base: &Pixmap, objs: &[Obj], opts: &RenderOpts) -> Pixmap {
     for o in &visible { draw_object(&mut pm, o, w, h, &mut spot, &visible); }
     pm
 }
+/// Draw the objects straight onto `pm` (no copy)
+pub fn draw_all(pm: &mut Pixmap, objs: &[Obj]) {
+    let (w, h) = (pm.width() as f32, pm.height() as f32);
+    let mut spot = false;
+    for o in objs { draw_object(pm, o, w, h, &mut spot, objs); }
+}
 
 #[cfg(test)]
 mod bench {

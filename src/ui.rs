@@ -308,3 +308,9 @@ pub fn grid_box<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 /// tooltip text
 pub fn tip(r: Response, key: &'static str) -> Response { r.on_hover_text(tr(key)) }
+
+/// Where a window first opens: at `align` of the window area, moved by `off`. The window can then be
+/// dragged anywhere by its title, to see what is behind it.
+pub fn spot(ctx: &egui::Context, align: egui::Align2, off: [f32; 2]) -> egui::Pos2 {
+    align.pos_in_rect(&ctx.content_rect()) + Vec2::new(off[0], off[1])
+}

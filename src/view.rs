@@ -9,15 +9,35 @@ use eframe::egui::{pos2, Rect, Vec2};
 use std::sync::Arc;
 use tiny_skia::{IntRect, Pixmap, PixmapPaint, Transform};
 
-/// The drawn picture and what it was drawn from
+/// The drawn picture and what it was drawn from.
+///
+/// With nothing drawn on the image, no second picture is kept at all: the screen is made straight from
+/// the image itself (`pm` is None). Only once items are drawn on it is there a finished picture (`pm`).
 pub struct Drawn {
     pub doc: usize,
-    pub base: Arc<Pixmap>,
+    /// the image it was drawn from (the document's own, or a preview)
+    pub img: Arc<image::RgbaImage>,
     pub objs: Vec<Obj>,
-    /// the finished picture; with no items on it, it is the image itself (no second copy)
-    pub pm: Arc<Pixmap>,
-    /// the image the drawable picture was made from here (to hand it back to the document)
-    pub from_img: Option<Arc<image::RgbaImage>>,
+    /// the image with its items drawn on it; None when there are no items
+    pub pm: Option<Pixmap>,
+}
+impl Drawn {
+    pub fn width(&self) -> u32 { self.img.width() }
+    pub fn height(&self) -> u32 { self.img.height() }
+    /// The colour of one pixel as it shows (straight, not premultiplied)
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        match &self.pm {
+            Some(pm) => pm.pixel(x, y).map(|q| { let c = q.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }),
+            None => (x < self.img.width() && y < self.img.height()).then(|| self.img.get_pixel(x, y).0),
+        }
+    }
+    /// The screen's copy of area `r`, halved k times
+    pub fn shrink(&self, k: u32, r: IntRect) -> (Vec<u8>, u32, u32, u32, u32) {
+        match &self.pm {
+            Some(pm) => shrink_raw(pm.data(), pm.width(), pm.height(), false, k, r),
+            None => shrink_raw(self.img.as_raw(), self.img.width(), self.img.height(), true, k, r),
+        }
+    }
 }
 
 /// What a change needs
@@ -44,15 +64,17 @@ fn to_int(r: Rect, w: u32, h: u32) -> Option<IntRect> {
 }
 
 /// Compare what was drawn with what should be drawn now
-pub fn plan(d: Option<&Drawn>, doc: usize, base: &Arc<Pixmap>, base_edit: Option<(usize, usize, IntRect)>, objs: &[Obj]) -> Plan {
+pub fn plan(d: Option<&Drawn>, doc: usize, img: &Arc<image::RgbaImage>, base_edit: Option<(usize, usize, IntRect)>, objs: &[Obj]) -> Plan {
     let Some(d) = d else { return Plan::Full };
     if d.doc != doc { return Plan::Full; }
-    let (w, h) = (d.pm.width(), d.pm.height());
+    // the first item drawn needs the finished picture made; the last one removed lets it go
+    if d.pm.is_none() != objs.is_empty() { return Plan::Full; }
+    let (w, h) = (d.width(), d.height());
     let mut area = Rect::NOTHING;
-    if !Arc::ptr_eq(&d.base, base) {
-        // the image changed: only one area of it, from the very picture drawn last time?
+    if !Arc::ptr_eq(&d.img, img) {
+        // the image changed: only one area of it, from the very image drawn last time?
         match base_edit {
-            Some((before, after, r)) if before == Arc::as_ptr(&d.base) as usize && after == Arc::as_ptr(base) as usize && base.width() == w && base.height() == h => {
+            Some((before, after, r)) if before == Arc::as_ptr(&d.img) as usize && after == Arc::as_ptr(img) as usize && img.width() == w && img.height() == h => {
                 area = Rect::from_min_size(pos2(r.x() as f32, r.y() as f32), Vec2::new(r.width() as f32, r.height() as f32));
             }
             _ => return Plan::Full,
@@ -88,33 +110,27 @@ pub fn plan(d: Option<&Drawn>, doc: usize, base: &Arc<Pixmap>, base_edit: Option
     }
 }
 
-/// Draw everything, turning the image into a drawable picture first when that was not done yet
-pub fn full_from(doc: usize, base: Result<Arc<Pixmap>, Arc<image::RgbaImage>>, objs: Vec<Obj>) -> Drawn {
-    match base {
-        Ok(b) => full(doc, b, objs),
-        Err(img) => { let mut d = full(doc, Arc::new(render::image_to_pixmap(&img)), objs); d.from_img = Some(img); d }
-    }
-}
-/// Draw everything
-pub fn full(doc: usize, base: Arc<Pixmap>, objs: Vec<Obj>) -> Drawn {
-    // nothing drawn on the image: share it instead of keeping a copy (a copy is made at the first item)
-    let pm = if objs.is_empty() { base.clone() } else { Arc::new(render::compose(&base, &objs, &render::RenderOpts { hide: None, base_override: None })) };
-    Drawn { doc, base, objs, pm, from_img: None }
+/// Draw everything. With no items nothing is drawn: the image itself is shown.
+pub fn full(doc: usize, img: Arc<image::RgbaImage>, objs: Vec<Obj>) -> Drawn {
+    let pm = if objs.is_empty() { None } else { let mut pm = render::image_to_pixmap(&img); render::draw_all(&mut pm, &objs); Some(pm) };
+    Drawn { doc, img, objs, pm }
 }
 
 /// Draw one area again: the image there, then every item that reaches into it
-pub fn area(d: &mut Drawn, base: &Arc<Pixmap>, objs: &[Obj], r: IntRect) {
-    d.base = base.clone();
-    let (w, h) = (d.pm.width() as f32, d.pm.height() as f32);
-    let Some(mut sub) = Pixmap::new(r.width(), r.height()) else { return };
+pub fn area(d: &mut Drawn, img: &Arc<image::RgbaImage>, objs: &[Obj], r: IntRect) {
+    d.img = img.clone();
+    d.objs = objs.to_vec();
+    let Some(pm) = d.pm.as_mut() else { return };
+    let (w, h) = (pm.width() as f32, pm.height() as f32);
     let rr = Rect::from_min_size(pos2(r.x() as f32, r.y() as f32), Vec2::new(r.width() as f32, r.height() as f32));
-    if let Some(part) = d.base.clone_rect(r) { sub.draw_pixmap(0, 0, part.as_ref(), &PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() }, Transform::identity(), None); }
+    // the image's pixels of that area, made drawable
+    let part = image::imageops::crop_imm(&**img, r.x() as u32, r.y() as u32, r.width(), r.height()).to_image();
+    let mut sub = render::image_to_pixmap(&part);
     let shift = Vec2::new(-(r.x() as f32), -(r.y() as f32));
     let moved: Vec<Obj> = objs.iter().filter(|o| matches!(o.kind, Kind::Spotlight { .. }) || reach(o).intersects(rr)).map(|o| { let mut o2 = o.clone(); o2.translate(shift); o2 }).collect();
     let mut spot = false;
     for o in &moved { render::draw_object(&mut sub, o, w, h, &mut spot, &moved); }
-    Arc::make_mut(&mut d.pm).draw_pixmap(r.x(), r.y(), sub.as_ref(), &PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() }, Transform::identity(), None);
-    d.objs = objs.to_vec();
+    pm.draw_pixmap(r.x(), r.y(), sub.as_ref(), &PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() }, Transform::identity(), None);
 }
 
 /// How many times to halve a picture of w x h for the screen: enough detail for this zoom,
@@ -131,16 +147,19 @@ pub fn shrink_steps(w: u32, h: u32, screen_px_per_image_px: f32) -> u32 {
 
 /// The picture halved k times (averaging each block), as premultiplied RGBA, for the area `r`
 /// (made to fit whole blocks). Returns the pixels, their width and height, and where they go in the small picture.
-pub fn shrink(pm: &Pixmap, k: u32, r: IntRect) -> (Vec<u8>, u32, u32, u32, u32) {
+#[cfg(test)]
+pub fn shrink(pm: &Pixmap, k: u32, r: IntRect) -> (Vec<u8>, u32, u32, u32, u32) { shrink_raw(pm.data(), pm.width(), pm.height(), false, k, r) }
+/// The same from raw RGBA pixels; `straight` when they are not premultiplied yet (an image's own pixels)
+pub fn shrink_raw(src: &[u8], w: u32, h: u32, straight: bool, k: u32, r: IntRect) -> (Vec<u8>, u32, u32, u32, u32) {
     let b = 1u32 << k;
-    let (w, h) = (pm.width(), pm.height());
     let (sx0, sy0) = (r.x() as u32 / b, r.y() as u32 / b);
     let (sx1, sy1) = ((r.right() as u32).div_ceil(b).min(w.div_ceil(b)), (r.bottom() as u32).div_ceil(b).min(h.div_ceil(b)));
     let (ow, oh) = (sx1 - sx0, sy1 - sy0);
-    let src = pm.data();
+    let pre = |c: u8, a: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
     if k == 0 {
         let mut out = Vec::with_capacity((ow * oh * 4) as usize);
         for y in sy0..sy1 { let s = ((y * w + sx0) * 4) as usize; out.extend_from_slice(&src[s..s + (ow * 4) as usize]); }
+        if straight { for p in out.chunks_exact_mut(4) { if p[3] < 255 { p[0] = pre(p[0], p[3]); p[1] = pre(p[1], p[3]); p[2] = pre(p[2], p[3]); } } }
         return (out, ow, oh, sx0, sy0);
     }
     let mut out = vec![0u8; (ow * oh * 4) as usize];
@@ -161,7 +180,8 @@ pub fn shrink(pm: &Pixmap, k: u32, r: IntRect) -> (Vec<u8>, u32, u32, u32, u32) 
                         let row = &src[((y * w + xs) * 4) as usize..((y * w + xe) * 4) as usize];
                         for (xi, px) in row.chunks_exact(4).enumerate() {
                             let o = (xi as u32 / b) as usize * 4;
-                            acc[o] += px[0] as u32; acc[o + 1] += px[1] as u32; acc[o + 2] += px[2] as u32; acc[o + 3] += px[3] as u32;
+                            let (r, g, bl) = if straight && px[3] < 255 { (pre(px[0], px[3]), pre(px[1], px[3]), pre(px[2], px[3])) } else { (px[0], px[1], px[2]) };
+                            acc[o] += r as u32; acc[o + 1] += g as u32; acc[o + 2] += bl as u32; acc[o + 3] += px[3] as u32;
                         }
                     }
                     let rows = y1 - y0;
@@ -184,28 +204,31 @@ mod tests {
     fn rect_obj(id: u64, x: f32) -> Obj { Obj { id, kind: Kind::Shape { rect: Rect::from_min_size(pos2(x, 100.0), Vec2::new(80.0, 60.0)), shape: ShapeKind::Rect, fill: None }, color: Rgba::RED, width: 4.0, dashed: false, shadow: true, opacity: 1.0, rot: 0.0 } }
     #[test]
     fn area_redraw_matches_full_redraw() {
-        let mut base = Pixmap::new(1200, 800).unwrap();
-        base.fill(tiny_skia::Color::from_rgba8(230, 240, 250, 255));
-        let base = Arc::new(base);
+        let base = Arc::new(image::RgbaImage::from_pixel(1200, 800, image::Rgba([230, 240, 250, 255])));
         let a = vec![rect_obj(1, 100.0), rect_obj(2, 400.0)];
         let mut d = full(0, base.clone(), a.clone());
         // move the second item: only its old and new places are drawn again
         let mut b = a.clone(); b[1].translate(Vec2::new(150.0, 40.0)); b.push(rect_obj(3, 900.0));
         match plan(Some(&d), 0, &base, None, &b) { Plan::Area(r) => area(&mut d, &base, &b, r), _ => panic!("expected an area") }
         let whole = full(0, base.clone(), b.clone());
-        assert_eq!(d.pm.data(), whole.pm.data());
+        assert_eq!(d.pm.as_ref().unwrap().data(), whole.pm.as_ref().unwrap().data());
         // nothing changed: nothing to do
         assert!(matches!(plan(Some(&d), 0, &base, None, &b), Plan::Nothing));
         // another picture: everything
         assert!(matches!(plan(Some(&d), 1, &base, None, &b), Plan::Full));
         // the image changed in one area only: that area
-        let mut pm2 = (*base).clone();
+        let mut img2 = (*base).clone();
         let r = IntRect::from_xywh(50, 50, 100, 80).unwrap();
-        pm2.fill_rect(tiny_skia::Rect::from_xywh(50.0, 50.0, 100.0, 80.0).unwrap(), &tiny_skia::Paint::default(), Transform::identity(), None);
-        let base2 = Arc::new(pm2);
+        for y in 50..130 { for x in 50..150 { img2.put_pixel(x, y, image::Rgba([0, 0, 0, 255])); } }
+        let base2 = Arc::new(img2);
         let edit = Some((Arc::as_ptr(&base) as usize, Arc::as_ptr(&base2) as usize, r));
         match plan(Some(&d), 0, &base2, edit, &b) { Plan::Area(a) => area(&mut d, &base2, &b, a), _ => panic!("expected an area") }
-        assert_eq!(d.pm.data(), full(0, base2.clone(), b.clone()).pm.data());
+        assert_eq!(d.pm.as_ref().unwrap().data(), full(0, base2.clone(), b.clone()).pm.as_ref().unwrap().data());
+        // no items: no second picture, and the screen reads the image itself
+        let plain = full(0, base2.clone(), Vec::new());
+        assert!(plain.pm.is_none());
+        assert_eq!(plain.pixel(60, 60), Some([0, 0, 0, 255]));
+        assert!(matches!(plan(Some(&plain), 0, &base2, None, &b), Plan::Full));
     }
     #[test]
     fn shrink_halves() {
