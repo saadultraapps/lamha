@@ -91,7 +91,7 @@ fn civil(t: i64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 #[cfg(windows)]
-pub use crate::win::{printers, print_pages, printer_settings_window, error_box, os_version, process_running, open_url, http_get, swap_and_restart, update_balloon, hide_editor, local_offset_secs, open_file, request_capture, reveal_file, set_autostart, start, suspend_hotkeys, update_hotkeys};
+pub use crate::win::{printers, print_pages, printer_settings_window, error_box, os_version, process_running, low_priority, open_url, http_get, swap_and_restart, update_balloon, hide_editor, local_offset_secs, open_file, request_capture, reveal_file, set_autostart, start, suspend_hotkeys, update_hotkeys};
 
 #[cfg(not(windows))]
 mod other {
@@ -127,6 +127,7 @@ mod other {
     pub fn printer_settings_window(_sh: &Shared, _n: &str, _s: &crate::print::PrintSettings, _p: Option<&[u8]>) -> Option<(Vec<u8>, bool, i16, u32)> { None }
     pub fn error_box(t: &str) { eprintln!("{}", t); }
     pub fn os_version() -> String { std::env::consts::OS.into() }
+    pub fn low_priority() {}
     pub fn process_running(pid: u32) -> bool { pid != 0 && std::fs::read_to_string(format!("/proc/{}/stat", pid)).map(|s| !s.contains(") Z ")).unwrap_or(false) }
     pub fn open_url(u: &str) { let _ = std::process::Command::new("xdg-open").arg(u).spawn(); }
     pub fn hide_editor(_s: &Shared) {}

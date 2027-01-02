@@ -1365,3 +1365,9 @@ pub fn memory_free() -> Option<u64> {
         if GlobalMemoryStatusEx(&mut m) != 0 { Some(m.ullAvailPhys) } else { None }
     }
 }
+
+/// This thread gives way to everything else (work in the background, like the size estimate)
+pub fn low_priority() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); }
+}

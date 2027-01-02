@@ -1350,20 +1350,8 @@ impl LamhaApp {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let ext = fmt.clone();
                 std::thread::Builder::new().name("size".into()).spawn(move || {
-                    // with nothing drawn on it, the image is saved as it is: no copies needed
-                    let owned;
-                    let img: &RgbaImage = if objs.is_empty() { &plain } else {
-                        let mut pm = render::image_to_pixmap(&plain);
-                        drop(plain);
-                        render::draw_all(&mut pm, &objs);
-                        owned = render::pixmap_to_image(&pm);
-                        drop(pm);
-                        &owned
-                    };
-                    let path = std::env::temp_dir().join(format!("lamha-size-{}.{}", std::process::id(), ext));
-                    let n = save_image(img, &path, &ex).ok().and_then(|_| std::fs::metadata(&path).ok()).map(|m| m.len());
-                    let _ = std::fs::remove_file(&path);
-                    let _ = tx.send(n);
+                    platform::low_priority();
+                    let _ = tx.send(estimate_size(&plain, &objs, &ext, &ex));
                 }).ok()?;
                 self.size_job = Some((key.clone(), rx));
                 ctx.request_repaint_after(Duration::from_millis(250));
@@ -3725,6 +3713,52 @@ const BIG_BYTES: u64 = 60 * 1_048_576;
 /// A smaller copy of a large picture has about this many pixels
 const SMALL_COPY_PIXELS: f64 = 24_000_000.0;
 
+/// About how many bytes `img` with `objs` drawn on it takes when saved as `ext` with `ex`.
+/// A large picture is not saved whole for this (that kept one processor core busy for a long time on
+/// big photos): a few bands across it, spread from top to bottom, are saved and the size scaled up.
+fn estimate_size(img: &RgbaImage, objs: &[Obj], ext: &str, ex: &crate::config::Export) -> Option<u64> {
+    let (w, h) = img.dimensions();
+    let total = w as f64 * h as f64;
+    // the size after "shrink large pictures", if that is on
+    let m = w.max(h);
+    let k = if ex.max_side > 0 && m > ex.max_side { ex.max_side as f64 / m as f64 } else { 1.0 };
+    let out_px = total * k * k;
+    const SAMPLE: f64 = 1_500_000.0;
+    let bands = 8u32;
+    let (sample, sample_px) = if total <= SAMPLE * 1.5 || h < bands * 8 {
+        (img.clone(), total)
+    } else {
+        let bh = ((SAMPLE / (w as f64 * bands as f64)).ceil() as u32).max(4).min(h / bands);
+        let mut out = RgbaImage::new(w, bh * bands);
+        for i in 0..bands {
+            let y0 = ((h - bh) as u64 * i as u64 / (bands - 1) as u64) as u32;
+            image::imageops::replace(&mut out, &image::imageops::crop_imm(img, 0, y0, w, bh).to_image(), 0, (i * bh) as i64);
+            // the items that reach into this band, moved with it
+            if !objs.is_empty() {
+                let band = Rect::from_min_size(pos2(0.0, y0 as f32), vec2(w as f32, bh as f32));
+                let here: Vec<Obj> = objs.iter().filter(|o| crate::view::reach(o).intersects(band)).map(|o| { let mut o2 = o.clone(); o2.translate(vec2(0.0, -(y0 as f32))); o2 }).collect();
+                if !here.is_empty() {
+                    let part = image::imageops::crop_imm(&out, 0, i * bh, w, bh).to_image();
+                    let mut pm = render::image_to_pixmap(&part);
+                    render::draw_all(&mut pm, &here);
+                    image::imageops::replace(&mut out, &render::pixmap_to_image(&pm), 0, (i * bh) as i64);
+                }
+            }
+        }
+        let px = w as f64 * (bh * bands) as f64;
+        (out, px)
+    };
+    let sample = if objs.is_empty() || sample_px < total { sample } else {
+        let mut pm = render::image_to_pixmap(&sample); render::draw_all(&mut pm, objs); render::pixmap_to_image(&pm)
+    };
+    // saved without shrinking: the scaling below accounts for it
+    let ex0 = crate::config::Export { max_side: 0, ..*ex };
+    let path = std::env::temp_dir().join(format!("lamha-size-{}.{}", std::process::id(), ext));
+    let n = save_image(&sample, &path, &ex0).ok().and_then(|_| std::fs::metadata(&path).ok()).map(|m| m.len());
+    let _ = std::fs::remove_file(&path);
+    n.map(|n| (n as f64 * out_px / sample_px).round() as u64)
+}
+
 /// What a size estimate was worked out for
 #[derive(Clone, Default, PartialEq)]
 struct SizeKey { doc: usize, rev: u64, name: String, how: String }
@@ -4048,5 +4082,31 @@ impl LamhaApp {
             });
         });
         if !open { *close = true; }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn estimate_is_close() {
+        // a photo-like picture: smooth colour with some noise and hard shapes
+        let (w, h) = (3000u32, 2400u32);
+        let mut seed = 7u32;
+        let img = image::RgbaImage::from_fn(w, h, |x, y| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            let n = (seed >> 24) as u8 / 8;
+            let inside = (x / 300 + y / 300) % 3 == 0;
+            let r = ((x * 255 / w) as u8).wrapping_add(n); let g = ((y * 255 / h) as u8).wrapping_add(n);
+            image::Rgba(if inside { [20, 30, 40, 255] } else { [r, g, 128, 255] })
+        });
+        for ext in ["png", "jpg"] {
+            let ex = crate::config::Export { jpg_q: 90, pdf_q: 0, max_side: 0, png_small: false };
+            let est = super::estimate_size(&img, &[], ext, &ex).unwrap() as f64;
+            let path = std::env::temp_dir().join(format!("lamha-size-test.{}", ext));
+            super::save_image(&img, &path, &ex).unwrap();
+            let real = std::fs::metadata(&path).unwrap().len() as f64;
+            let _ = std::fs::remove_file(&path);
+            assert!((est / real - 1.0).abs() < 0.3, "{}: estimate {} real {}", ext, est, real);
+        }
     }
 }
