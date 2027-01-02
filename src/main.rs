@@ -114,6 +114,8 @@ fn main() {
     if crashed_before { shared.toast(i18n::raw("Lamha did not close normally last time. The details were saved in the problem log (Settings > About).").to_string()); }
     log(&format!("settings loaded, start hidden: {}", hidden));
     platform::start(shared.clone());
+    #[cfg(windows)]
+    { let s3 = shared.clone(); crashlog::start_watch(move || win::editor_hidden(&s3)); }
     log("tray icon and shortcuts ready");
     update::cleanup();
     if args.iter().any(|a| a == "--updated") { shared.toast(i18n::raw("Lamha was updated to version {}").replacen("{}", update::VERSION_LABEL, 1)); }

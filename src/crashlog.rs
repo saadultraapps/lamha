@@ -132,3 +132,50 @@ mod tests {
         assert_eq!(super::csv("a \"b\", c\nd"), "\"a \"\"b\"\", c d\"");
     }
 }
+
+/// Frames drawn so far (the editor counts them), and the last reasons it gave for drawing again
+pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WANT_CAUSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static CAUSES: Mutex<String> = Mutex::new(String::new());
+
+/// Watches how much processor time Lamha uses. When it stays busy with nothing to do, it writes which
+/// part of it is busy into lamha.log and the problem log, so the cause can be found on that PC.
+#[cfg(windows)]
+pub fn start_watch(hidden: impl Fn() -> bool + Send + 'static) {
+    use std::sync::atomic::Ordering;
+    let _ = std::thread::Builder::new().name("watch".into()).spawn(move || {
+        let step = std::time::Duration::from_secs(10);
+        let mut last_cpu = crate::win::process_cpu();
+        let mut last_threads = crate::win::thread_cpu();
+        let mut last_frames = FRAMES.load(Ordering::Relaxed);
+        let mut busy_runs = 0u32;
+        let mut last_row: Option<std::time::Instant> = None;
+        loop {
+            std::thread::sleep(step);
+            let cpu = crate::win::process_cpu();
+            let frames = FRAMES.load(Ordering::Relaxed);
+            // share of one processor core over the last 10 seconds
+            let pct = (cpu.saturating_sub(last_cpu)) as f64 / (step.as_nanos() as f64 / 100.0) * 100.0;
+            let threads = crate::win::thread_cpu();
+            if pct > 20.0 { busy_runs += 1; WANT_CAUSES.store(true, Ordering::Relaxed); } else { busy_runs = 0; }
+            if busy_runs >= 2 {
+                let mut busy: Vec<(String, f64)> = threads.iter().filter_map(|(id, name, t)| {
+                    let before = last_threads.iter().find(|(i, _, _)| i == id).map(|x| x.2).unwrap_or(0);
+                    let p = t.saturating_sub(before) as f64 / (step.as_nanos() as f64 / 100.0) * 100.0;
+                    (p >= 5.0).then(|| (if name.is_empty() { format!("thread {}", id) } else { format!("{} ({})", name, id) }, p))
+                }).collect();
+                busy.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let list = busy.iter().map(|(n, p)| format!("{} {:.0}%", n, p)).collect::<Vec<_>>().join(", ");
+                let causes = CAUSES.lock().map(|c| c.clone()).unwrap_or_default();
+                let line = format!("busy: {:.0}% of one core, {} frames in 10 s, window {}, threads: {}, last reasons to draw: {}", pct, frames.saturating_sub(last_frames), if hidden() { "hidden" } else { "shown" }, list, causes);
+                crate::log(&line);
+                if last_row.map(|t| t.elapsed() > std::time::Duration::from_secs(600)).unwrap_or(true) {
+                    add("High processor use", &line);
+                    last_row = Some(std::time::Instant::now());
+                }
+                busy_runs = 0;
+            }
+            last_cpu = cpu; last_threads = threads; last_frames = frames;
+        }
+    });
+}

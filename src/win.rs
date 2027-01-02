@@ -1371,3 +1371,60 @@ pub fn low_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST); }
 }
+
+/// True while the editor window is hidden next to the clock or minimised
+pub fn editor_hidden(s: &Shared) -> bool {
+    let h = editor(s);
+    unsafe { h.is_null() || IsWindowVisible(h) == 0 || IsIconic(h) != 0 }
+}
+/// Processor time this program has used so far, in 100-nanosecond steps
+pub fn process_cpu() -> u64 {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    unsafe {
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        if GetProcessTimes(GetCurrentProcess(), &mut t[0], &mut t[1], &mut t[2], &mut t[3]) == 0 { return 0; }
+        let v = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        v(&t[2]) + v(&t[3])
+    }
+}
+/// Each thread of this program: its number, name and processor time so far
+pub fn thread_cpu() -> Vec<(u32, String, u64)> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+    use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE { return out; }
+        // GetThreadDescription is missing before Windows 10: looked up by name
+        let k = wz("kernel32.dll");
+        let kh = GetModuleHandleW(k.as_ptr());
+        let gtd = if kh.is_null() { None } else { windows_sys::Win32::System::LibraryLoader::GetProcAddress(kh, b"GetThreadDescription\0".as_ptr()) };
+        type Gtd = unsafe extern "system" fn(HANDLE, *mut *mut u16) -> i32;
+        let gtd: Option<Gtd> = gtd.map(|f| std::mem::transmute(f));
+        let me = std::process::id();
+        let mut e: THREADENTRY32 = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        if Thread32First(snap, &mut e) != 0 {
+            loop {
+                if e.th32OwnerProcessID == me {
+                    let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, e.th32ThreadID);
+                    if !h.is_null() {
+                        let mut t: [FILETIME; 4] = std::mem::zeroed();
+                        let v = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+                        let cpu = if GetThreadTimes(h, &mut t[0], &mut t[1], &mut t[2], &mut t[3]) != 0 { v(&t[2]) + v(&t[3]) } else { 0 };
+                        let mut name = String::new();
+                        if let Some(f) = gtd {
+                            let mut p: *mut u16 = std::ptr::null_mut();
+                            if f(h, &mut p) >= 0 && !p.is_null() { let mut n = 0; while *p.add(n) != 0 { n += 1; } name = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)); windows_sys::Win32::Foundation::LocalFree(p as _); }
+                        }
+                        CloseHandle(h);
+                        out.push((e.th32ThreadID, name, cpu));
+                    }
+                }
+                if Thread32Next(snap, &mut e) == 0 { break; }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}

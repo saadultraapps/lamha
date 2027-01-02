@@ -35,7 +35,10 @@ fn create_event_loop(native_options: &mut epi::NativeOptions) -> Result<EventLoo
     }
 
     profiling::scope!("EventLoopBuilder::build");
-    Ok(builder.build()?)
+    let event_loop = builder.build()?;
+    // Lamha: raw mouse movement is not used; without it, moving the mouse over other programs never wakes this one
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    Ok(event_loop)
 }
 
 /// Access a thread-local event loop.

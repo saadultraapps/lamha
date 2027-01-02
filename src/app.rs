@@ -751,6 +751,14 @@ impl LamhaApp {
     pub fn exit(&mut self) { self.geom.save(); }
     /// One frame of the editor
     pub fn frame(&mut self, ctx: &egui::Context) {
+        crate::crashlog::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if crate::crashlog::WANT_CAUSES.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let c: Vec<String> = ctx.repaint_causes().iter().map(|c| format!("{}", c)).collect();
+            if let Ok(mut g) = crate::crashlog::CAUSES.lock() { *g = c.join("; "); }
+        }
+        // Next to the clock nothing is seen: if Windows keeps asking this hidden window to draw, it waits a
+        // little each time instead of taking a whole processor core
+        if platform::editor_hidden(&self.shared) { std::thread::sleep(Duration::from_millis(50)); }
         if !self.first_frame_logged { self.first_frame_logged = true; crate::log("first frame drawn"); }
         self.dark = ctx.theme() == egui::Theme::Dark;
         if self.first_frame {
